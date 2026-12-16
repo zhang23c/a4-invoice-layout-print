@@ -1,0 +1,2945 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>票据 A4 合并打印</title>
+<script src="lib/pdf-lib.min.js"></script>
+<script src="lib/pdf.min.js"></script>
+<!-- 修复：非内嵌中文字体（如南京地铁发票的 STSong-Light + UniGB-UCS2-H）在 pdf.js 中会因
+     缺少字形轮廓而静默留白。改为直接 ctx.fillText，让浏览器用系统/网页中文字体回退显示。 -->
+<script>
+(function () {
+  if (!window.pdfjsLib || !pdfjsLib.CanvasGraphics) return;
+  const CG = pdfjsLib.CanvasGraphics;
+
+  // 1) 缺失字形（missingFile）的字体：跳过空路径绘制，改用 fillText（浏览器字体回退）
+  const origPaintChar = CG.prototype.paintChar;
+  CG.prototype.paintChar = function (character, x, y, patternTransform) {
+    const font = this.current && this.current.font;
+    if (font && font.missingFile) {
+      const ctx = this.ctx;
+      const m = (this.current.textRenderingMode || 0) & 3; // FILL_STROKE_MASK = 3
+      const doFill = (m === 0 || m === 2);    // FILL=0, FILL_STROKE=2
+      const doStroke = (m === 1 || m === 2);  // STROKE=1, FILL_STROKE=2
+      if (doFill) ctx.fillText(character, x, y);
+      if (doStroke) ctx.strokeText(character, x, y);
+      return;
+    }
+    return origPaintChar.call(this, character, x, y, patternTransform);
+  };
+
+  // 2) 给 ctx.font 追加中文字体回退栈，提升跨系统兼容性（覆盖 sans-serif 未映射到中文字体的情况）
+  const origSetFont = CG.prototype.setFont;
+  CG.prototype.setFont = function () {
+    const r = origSetFont.apply(this, arguments);
+    try {
+      const ctx = this.ctx;
+      if (ctx && ctx.font && /(sans-serif|serif|monospace)\s*$/i.test(ctx.font)) {
+        ctx.font = ctx.font.replace(/(sans-serif|serif|monospace)\s*$/i,
+          '"Microsoft YaHei","SimSun","PingFang SC","Noto Sans CJK SC",$1');
+      }
+    } catch (e) { /* noop */ }
+    return r;
+  };
+})();
+</script>
+<style>
+  :root{
+    --ink:#101828; --ink2:#475467; --ink3:#98a2b3;
+    --line:#e6e9f0; --line2:#eef1f6;
+    --blue:#2563eb; --blue-d:#1d4ed8; --blue-bg:#eff4ff;
+    --red:#dc2626;
+    --r-lg:14px; --r-md:10px; --r-sm:8px;
+  }
+  *{ box-sizing:border-box; }
+  html,body{ margin:0; }
+  body{
+    min-height:100vh; color:var(--ink); font-size:14px;
+    font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",system-ui,sans-serif;
+    background:linear-gradient(155deg,#eef5ff 0%,#f1f4ff 42%,#f6f1ff 100%);
+    background-attachment:fixed;
+    -webkit-font-smoothing:antialiased;
+  }
+
+  /* ── 顶栏 ── */
+  .topbar{ background:#fff; border-bottom:1px solid var(--line); }
+  .topbar-in{ max-width:1400px; margin:0 auto; padding:0 24px; height:60px;
+              display:flex; align-items:center; justify-content:space-between; gap:16px; }
+  .brand{ display:flex; align-items:center; gap:9px; min-width:0; }
+  .brand svg{ width:21px; height:21px; color:var(--blue); flex:0 0 auto; }
+  .brand h1{ font-size:17px; font-weight:700; margin:0; letter-spacing:.2px; white-space:nowrap; }
+  .brand .tag{ font-size:11.5px; font-weight:600; color:var(--blue); background:var(--blue-bg);
+               padding:2.5px 8px; border-radius:20px; white-space:nowrap; }
+  .topbar .note{ font-size:12.5px; color:var(--ink3); white-space:nowrap; }
+
+  .wrap{ max-width:1400px; margin:0 auto; padding:20px 24px 30px; }
+
+  /* ── 两列 ── */
+  .layout{ display:grid; grid-template-columns:minmax(0,1fr) minmax(356px,404px);
+           gap:20px; align-items:start; }
+
+  .card{ background:#fff; border:1px solid var(--line); border-radius:var(--r-lg);
+         box-shadow:0 1px 2px rgba(16,24,40,.04); }
+
+  /* ── 左：预览 ── */
+  .preview-card{ position:sticky; top:20px; height:calc(100vh - 110px); min-height:460px;
+                 display:flex; flex-direction:column; overflow:hidden; }
+  .card-head{ flex:0 0 auto; display:flex; align-items:center; gap:10px;
+              padding:13px 18px; border-bottom:1px solid var(--line2); }
+  .card-head h2{ font-size:15px; font-weight:600; margin:0; }
+  .card-head .meta{ font-size:12.5px; color:var(--ink3); }
+  .head-actions{ margin-left:auto; display:flex; align-items:center; gap:8px; }
+
+  .btn{ font:inherit; font-size:13px; height:34px; padding:0 13px; border-radius:var(--r-sm);
+        border:1px solid var(--line); background:#fff; color:var(--ink2); cursor:pointer;
+        display:inline-flex; align-items:center; gap:6px; text-decoration:none;
+        transition:background .15s,border-color .15s,color .15s; white-space:nowrap; }
+  .btn:hover{ background:#fafbfe; border-color:#cfd7e6; color:var(--ink); }
+  .btn.primary{ background:var(--blue); border-color:var(--blue); color:#fff; font-weight:600; }
+  .btn.primary:hover{ background:var(--blue-d); border-color:var(--blue-d); color:#fff; }
+  .btn.is-disabled{ background:#f2f4f8; border-color:#e9ecf2; color:#b3bac6;
+                    pointer-events:none; box-shadow:none; }
+  .btn[hidden]{ display:none; }
+  .btn.on{ background:var(--blue-bg); border-color:#c7d7fb; color:var(--blue); }
+
+  .pv-body{ flex:1 1 auto; min-height:0; padding:12px; background:#f7f8fb; }
+  .pv-body iframe{ width:100%; height:100%; border:1px solid #e6e9f0; border-radius:10px;
+                   background:#fff; display:block; }
+  .pv-empty{ height:100%; width:auto; aspect-ratio:210 / 297;
+             max-width:min(100%,560px); margin:0 auto; display:flex;
+             flex-direction:column; align-items:center; justify-content:center; gap:9px;
+             text-align:center; padding:24px; background:#fff;
+             border:1.5px dashed #dfe4ee; border-radius:10px;
+             color:#9aa4b5; font-size:13px; }
+  .pv-empty svg{ width:34px; height:34px; color:#c8d0dd; }
+  .pv-empty .em-sub{ font-size:12px; color:#b9c1cd; }
+
+  /* ── 右：添加文件 ── */
+  .col-side{ display:flex; flex-direction:column; gap:14px; }
+  .side-card{ padding:16px; display:flex; flex-direction:column; gap:13px; }
+  .side-title{ display:flex; align-items:center; gap:8px; font-size:15px; font-weight:600; margin:0; }
+  .side-title svg{ width:17px; height:17px; color:var(--ink2); }
+
+  .dropzone{ display:flex; flex-direction:column; align-items:center; justify-content:center;
+             gap:5px; padding:24px 16px; text-align:center; cursor:pointer;
+             border:1.5px dashed #d9dfea; border-radius:12px; background:#fbfcff;
+             transition:border-color .15s,background .15s; }
+  .dropzone:hover{ border-color:#a8c0f5; background:#f5f8ff; }
+  .dropzone svg{ width:26px; height:26px; color:#a3aec2; margin-bottom:2px; }
+  .dz-main{ font-size:13.5px; font-weight:500; color:var(--ink2); }
+  .dz-sub{ font-size:12px; color:var(--ink3); }
+
+  .list-head{ display:flex; align-items:center; gap:8px; font-size:13px; color:var(--ink2); }
+  .badge{ font-size:11.5px; font-weight:600; color:var(--ink2); background:#f2f4f8;
+          border-radius:20px; padding:1px 7px; font-variant-numeric:tabular-nums; }
+  .ghost-btn{ margin-left:auto; font:inherit; font-size:12.5px; color:var(--ink3);
+              display:inline-flex; align-items:center; gap:5px; padding:5px 10px;
+              border:1px solid var(--line); border-radius:var(--r-sm); background:#fff;
+              cursor:pointer; transition:.15s; }
+  .ghost-btn svg{ width:13px; height:13px; }
+  .ghost-btn:hover:not(:disabled){ color:var(--red); border-color:#f2c9c9; background:#fef7f7; }
+  .ghost-btn:disabled{ opacity:.45; cursor:not-allowed; }
+
+  .file-list{ display:flex; flex-direction:column; gap:8px; overflow-y:auto;
+              max-height:calc(100vh - 640px); min-height:132px; padding-right:3px; }
+  .file-list::-webkit-scrollbar{ width:6px; }
+  .file-list::-webkit-scrollbar-thumb{ background:#dce1ea; border-radius:3px; }
+  .file-list:empty{ display:none; }
+
+  .file-item{ display:flex; align-items:center; gap:8px; padding:8px;
+              border:1px solid var(--line2); border-radius:10px; background:#fff;
+              transition:border-color .15s,background .15s; }
+  .file-item:hover{ border-color:#dde3ee; background:#fcfdff; }
+  .file-item[draggable="true"]{ cursor:grab; }
+  .file-item.dragging{ opacity:.45; cursor:grabbing; }
+  .file-item.drag-over{ border-color:var(--blue); box-shadow:0 -2px 0 0 var(--blue) inset; }
+  .file-item.is-bad{ border-color:#f6c9c9; background:#fffafa; }
+  .grip{ flex:0 0 auto; width:13px; color:#bcc6d6; cursor:grab; display:flex;
+         align-items:center; justify-content:center; border-radius:4px; }
+  .grip:hover{ color:#7b8ba3; background:#f2f5fa; }
+  .grip:active{ cursor:grabbing; }
+  .file-item:hover .grip{ color:#9aa6ba; }
+  body.busy .file-list, body.busy .dropzone, body.busy .adv-body,
+  body.busy .list-head .ghost-btn{ opacity:.55; pointer-events:none; }
+  body.busy .dropzone{ cursor:progress; }
+  .thumb{ position:relative; flex:0 0 auto; width:58px; height:42px; border-radius:6px;
+          display:flex; align-items:center; justify-content:center; overflow:hidden;
+          background:#f5f7fa; border:1px solid #eef1f6; font-size:10px; color:#a8b0bd; }
+  .thumb img{ max-width:100%; max-height:100%; display:block; }
+  .thumb{ cursor:pointer; }
+  .thumb:hover{ border-color:#c9d6ea; background:#eef3fb; }
+  .idx{ position:absolute; left:3px; top:3px; background:rgba(16,24,40,.6); color:#fff;
+        font-size:9.5px; line-height:1; padding:2px 4px; border-radius:4px; }
+  .file-item .meta{ flex:1 1 auto; min-width:0; display:flex; flex-direction:column; gap:3px; }
+  .file-item .name{ font-size:12.5px; color:var(--ink); white-space:nowrap;
+                    overflow:hidden; text-overflow:ellipsis; }
+  .ftags{ display:flex; align-items:center; gap:7px; font-size:11.5px; color:var(--ink3);
+          white-space:nowrap; overflow:hidden; }
+  select.crop{ font:inherit; font-size:11.5px; color:var(--ink2); padding:1px 4px;
+               border:1px solid transparent; border-radius:5px; background:#f4f6fb;
+               cursor:pointer; max-width:120px; }
+  select.crop:hover{ border-color:#dde3ee; background:#fff; }
+  .ftags .pg{ font-size:10.5px; color:#3b6ef0; background:#eef3ff;
+              padding:1px 5px; border-radius:4px; letter-spacing:.2px; }
+  .del{ flex:0 0 auto; width:22px; height:22px; border:none; background:transparent;
+        color:#b8c0cd; font-size:17px; line-height:1; border-radius:5px; cursor:pointer; }
+  .del:hover{ background:#fdecec; color:var(--red); }
+
+  .empty-inline{ font-size:12.5px; color:var(--ink3); text-align:center; padding:4px 0; }
+
+  /* 排版设置：常显，不再折叠 */
+  .adv{ border-top:1px solid var(--line2); padding-top:12px; }
+  .adv-title{ display:flex; align-items:center; gap:6px; font-size:12.5px; color:var(--ink2);
+              margin-bottom:10px; }
+  .adv-title svg{ width:14px; height:14px; color:var(--ink3); }
+  .adv-body{ display:flex; flex-direction:column; gap:9px; }
+  .field-row{ display:grid; grid-template-columns:1fr 1fr; gap:9px; }
+  .field{ display:flex; align-items:center; gap:9px; font-size:12.5px; color:var(--ink2); }
+  .field > span{ flex:0 0 auto; }
+  .field select{ flex:1 1 auto; min-width:0; font:inherit; font-size:12.5px; padding:6px 8px;
+                 border:1px solid var(--line); border-radius:7px; background:#fff; color:var(--ink); }
+  .field-line{ display:grid; grid-template-columns:auto 1fr; }
+  .field-line input[type=text]{ flex:1 1 auto; min-width:0; font:inherit; font-size:12.5px;
+                 height:30px; padding:0 9px; border:1px solid var(--line); border-radius:7px;
+                 background:#fff; color:var(--ink); }
+  .field-line input[type=text]::placeholder{ color:#b9c1cd; }
+  .chk{ display:flex; align-items:center; gap:6px; font-size:12.5px; color:var(--ink2); cursor:pointer; }
+  .adv-note{ margin:0; font-size:11.5px; line-height:1.6; color:var(--ink3); }
+
+  .status{ font-size:12.5px; color:var(--ink3); min-height:16px; line-height:1.5; }
+  .status:empty{ display:none; }
+  .status.ok{ color:#15803d; }
+  .status.err{ color:#b42318; }
+
+  /* 金额统计面板（识别结果）—— 功能暂注释，后续优化再启用
+  .stats{ display:flex; flex-direction:column; gap:6px; padding:10px 12px;
+          background:var(--blue-bg); border:1px solid #dbe7ff; border-radius:10px; }
+  .stats[hidden]{ display:none; }
+  .stats-row{ display:flex; align-items:baseline; gap:10px; flex-wrap:wrap; }
+  .stats-amt{ font-size:18px; font-weight:700; color:var(--blue); font-variant-numeric:tabular-nums; }
+  .stats-cap{ font-size:12.5px; color:var(--ink2); }
+  .stats-sub{ font-size:11.5px; color:var(--ink3); }
+  .stats-actions{ display:flex; }
+  .stats-actions .ghost-btn{ margin-left:0; color:var(--blue); border-color:#c7d7fb; }
+  .stats-actions .ghost-btn:hover:not(:disabled){ color:var(--blue-d); border-color:var(--blue); background:#eaf1ff; }
+  .ftags .amt{ font-weight:600; color:#d97706; font-variant-numeric:tabular-nums; }
+  .ftags .amt.none{ font-weight:400; color:var(--ink3); }
+  .ftags .date{ color:#3b6ef0; font-variant-numeric:tabular-nums; }
+  */
+
+  /* 进度条 + 计时 */
+  .prog{ display:none; }
+  .prog.on{ display:block; }
+  .prog .track{ position:relative; height:8px; background:#eceff5; border-radius:5px; overflow:hidden; }
+  .prog .fill{ position:absolute; left:0; top:0; bottom:0; width:0%; border-radius:5px;
+               background:linear-gradient(90deg,#2563eb,#3fa9f5); transition:width .2s ease; }
+  .prog .fill.err{ background:linear-gradient(90deg,#dc2626,#f08a6a); }
+  .prog .meta{ display:flex; justify-content:space-between; align-items:baseline; gap:12px;
+               margin-top:6px; font-size:11.5px; color:var(--ink3); }
+  .prog .meta .name{ flex:1 1 auto; min-width:0; overflow:hidden; text-overflow:ellipsis;
+                     white-space:nowrap; }
+  .prog .meta .time{ flex:0 0 auto; font-weight:600; color:var(--blue);
+                     font-variant-numeric:tabular-nums; }
+
+  .gen{ width:100%; height:44px; border:none; border-radius:10px; background:var(--blue);
+        color:#fff; font-family:inherit; font-size:14.5px; font-weight:600; cursor:pointer;
+        box-shadow:0 1px 2px rgba(37,99,235,.24); transition:background .15s; }
+  .gen:hover:not(:disabled){ background:var(--blue-d); }
+  .gen:disabled{ background:#e8ecf4; color:#a9b2c1; cursor:not-allowed; box-shadow:none; }
+
+  .tip-card{ padding:14px 16px; display:flex; flex-direction:column; gap:9px; }
+  .tip-row{ display:flex; gap:8px; font-size:12.5px; color:var(--ink2); line-height:1.6; }
+  .tip-row svg{ width:14px; height:14px; flex:0 0 auto; margin-top:3px; color:#9aa8c0; }
+
+  .drop-hint{ position:fixed; inset:0; z-index:60; display:none; align-items:center;              justify-content:center; font-size:17px; font-weight:600; color:var(--blue);
+              background:rgba(37,99,235,.07); border:3px dashed rgba(37,99,235,.55);
+              pointer-events:none; }
+  body.drag .drop-hint{ display:flex; }
+
+  @media (max-width:1080px){
+    .layout{ grid-template-columns:1fr; }
+    .preview-card{ position:static; height:auto; min-height:0; }
+    .pv-body{ height:62vh; }
+    .file-list{ max-height:none; }
+  }
+  /* 屏幕不够高时优先保证「上传 → 列表 → 生成」这条主线，收起装饰性说明卡 */
+  @media (max-height:880px){
+    .tip-card{ display:none; }
+    .dropzone{ padding:18px 16px; }
+  }
+</style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-in">
+      <div class="brand">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+             stroke-linecap="round" stroke-linejoin="round">
+          <path d="M6 2h12v20l-3-2-3 2-3-2-3 2V2z"/><path d="M9 7h6M9 11h6M9 15h4"/>
+        </svg>
+        <h1>票据 A4 合并打印</h1>
+        <span class="tag">本地处理</span>
+      </div>
+      <div class="note">每页最多 2 张 · 数据不上传</div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <div class="layout">
+
+      <!-- 左：预览 -->
+      <section class="card preview-card">
+        <div class="card-head">
+          <h2>合并预览</h2>
+          <span class="meta" id="pvMeta">尚未生成</span>
+          <div class="head-actions">
+            <button class="btn" id="btnFit" hidden>整页显示</button>
+            <button class="btn" id="btnOpen" hidden>新窗口打开</button>
+            <button class="btn" id="btnRegen" hidden>重新整理</button>
+            <a class="btn primary is-disabled" id="btnSave" aria-disabled="true">下载 PDF</a>
+          </div>
+        </div>
+        <div class="pv-body" id="preview"></div>
+      </section>
+
+      <!-- 右：添加文件 -->
+      <aside class="col-side">
+        <div class="card side-card">
+        <h2 class="side-title">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+               stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 16V4"/><path d="M7 9l5-5 5 5"/><path d="M4 16v3a1 1 0 001 1h14a1 1 0 001-1v-3"/>
+          </svg>
+          添加票据文件
+        </h2>
+
+        <label class="dropzone" id="dropzone">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"
+               stroke-linecap="round" stroke-linejoin="round">
+            <path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8l-5-5z"/>
+            <path d="M14 3v5h5"/>
+          </svg>
+          <div class="dz-main">把票据拖进来</div>
+          <div class="dz-sub">或点击选择文件（PDF / PNG / JPG，可多选）</div>          <input id="file" type="file" accept=".pdf,.png,.jpg,.jpeg" multiple hidden>
+        </label>
+
+        <div class="list-head">
+          <span>已添加的文件</span>
+          <span class="badge" id="countBadge">0</span>
+          <button class="ghost-btn" id="clear" disabled>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+                 stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 7h16"/><path d="M9 7V5h6v2"/><path d="M6 7l1 13h10l1-13"/>
+            </svg>
+            清空
+          </button>
+        </div>
+
+        <!-- 金额统计面板：功能暂注释，后续优化再启用
+        <div class="stats" id="stats" hidden>
+          <div class="stats-row">
+            <span class="stats-amt" id="statAmount">合计 ¥0.00</span>
+            <span class="stats-cap" id="statCap"></span>
+          </div>
+          <div class="stats-sub" id="statSub"></div>
+          <div class="stats-actions">
+            <button class="ghost-btn" id="btnCsv" title="导出一份报销清单（文件名、发票号、金额、日期、项目）">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+                   stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 19h16"/>
+              </svg>
+              导出清单 CSV
+            </button>
+          </div>
+        </div>
+        -->
+
+        <div id="list" class="file-list"></div>
+        <div id="empty" class="empty-inline">还没有文件，拖一个进来试试</div>
+        <div class="status" id="status"></div>
+        <div id="logTip" hidden
+             style="font-size:12px;line-height:1.7;color:#8a9099;margin-top:6px;word-break:break-all;"></div>
+        <button class="ghost-btn" id="btnLog" hidden title="生成结束后可点此下载本次排版日志（不点就不保存）"
+                style="font-size:12px;margin-top:6px;">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+               stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 3v12"/><path d="M7 10l5 5 5-5"/><path d="M4 19h16"/>
+          </svg>
+          下载本次日志
+        </button>
+
+        <div class="adv" id="adv">
+          <div class="adv-title">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+                 stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="3"/>
+              <path d="M19.4 15a1.7 1.7 0 00.3 1.9l.1.1a2 2 0 11-2.8 2.8l-.1-.1a1.7 1.7 0 00-1.9-.3 1.7 1.7 0 00-1 1.5V21a2 2 0 11-4 0v-.1a1.7 1.7 0 00-1.1-1.5 1.7 1.7 0 00-1.9.3l-.1.1a2 2 0 11-2.8-2.8l.1-.1a1.7 1.7 0 00.3-1.9 1.7 1.7 0 00-1.5-1H3a2 2 0 110-4h.1a1.7 1.7 0 001.5-1.1 1.7 1.7 0 00-.3-1.9l-.1-.1a2 2 0 112.8-2.8l.1.1a1.7 1.7 0 001.9.3H9a1.7 1.7 0 001-1.5V3a2 2 0 114 0v.1a1.7 1.7 0 001 1.5 1.7 1.7 0 001.9-.3l.1-.1a2 2 0 112.8 2.8l-.1.1a1.7 1.7 0 00-.3 1.9V9a1.7 1.7 0 001.5 1H21a2 2 0 110 4h-.1a1.7 1.7 0 00-1.5 1z"/>
+            </svg>
+            排版设置
+          </div>
+          <div class="adv-body">
+            <label class="field field-line" title="这一行字用在两个地方：生成的 PDF 文件名，以及每页中间裁切线上的标注。留空则文件名用「票据A4合并」、裁切线上不印字">
+              <span>项目信息</span>
+              <input id="outName" type="text" spellcheck="false" autocomplete="off"
+                     placeholder="如 示例客户_10.26-10.30（同时作文件名）">
+            </label>
+            <div class="field-row">
+              <label class="field" title="在纸张左侧留出一条空白，专门给涂胶棒用，粘到报销单上不会盖住票面文字">
+                <span>左侧留胶边</span>
+                <select id="glueLeft">
+                  <option value="0" selected>不留</option>
+                  <option value="8">8mm</option>
+                  <option value="10">10mm</option>
+                  <option value="12">12mm</option>
+                  <option value="15">15mm</option>
+                  <option value="20">20mm</option>
+                </select>
+              </label>
+              <label class="chk" title="上下两块的分界处印一条虚线，打印后照着剪；位置每页都固定，只剩一张票的页面也印">
+                <input type="checkbox" id="cutline" checked> 打印中间裁切线
+              </label>
+            </div>
+            <p class="adv-note">一页固定切成上下两块（各约 138mm 高，中间留 8mm 走剪刀），位置和大小每页完全一样，变的只是票缩进块里的比例。这两个块只是排版用的隐形约束，不会印出来，页面上只有一条中缝裁切线。所以哪怕最后一页只剩一张票，它也照样落在上半块、跟别的页同一个尺度和位置，不会撑成整页。PDF 里本来就横躺的会自动摆正，判错了点缩略图手动转。</p>
+          </div>
+        </div>
+
+        <div class="prog" id="prog">
+          <div class="track"><div class="fill" id="progFill"></div></div>
+          <div class="meta">
+            <span class="name" id="progName"></span>
+            <span class="time" id="progTime">0.0 s</span>
+          </div>
+        </div>
+
+        <button class="gen" id="gen" disabled>生成 A4 PDF</button>
+        </div>
+
+        <div class="card tip-card">
+          <div class="tip-row">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+                 stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3l7 3v6c0 4.2-2.9 7.8-7 9-4.1-1.2-7-4.8-7-9V6l7-3z"/><path d="M9.5 12l1.8 1.8 3.4-3.6"/>
+            </svg>
+            <span>票据只在本机处理，不会上传。</span>
+          </div>
+          <div class="tip-row">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+                 stroke-linecap="round" stroke-linejoin="round">
+              <rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a1 1 0 011-1h9"/>
+            </svg>
+            <span>重复文件自动跳过（按内容识别）。</span>
+          </div>
+          <div class="tip-row">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7"
+                 stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 4v11"/><path d="M8 11l4 4 4-4"/><path d="M4 19h16"/>
+            </svg>
+            <span>下载 PDF 后可直接打印，一页两张。</span>
+          </div>
+        </div>
+      </aside>
+
+    </div>
+  </main>
+
+  <div class="drop-hint">松开鼠标，把票据加进来</div>
+
+<script>
+const state = {
+  files: [],
+  lastUrl: null,
+  generating: false,    // 生成锁：同一时刻只允许一个生成任务
+  importing: false,     // 导入锁：避免并发导入重复添加同一文件
+  outputValid: false,   // 当前预览/下载链接是否仍对应当前的文件与设置
+  lastBytes: null       // 上次生成的 PDF 字节，保存时直接写盘（不再走 <a download>）
+};
+const fileInput = document.getElementById('file');
+const listEl = document.getElementById('list');
+const emptyEl = document.getElementById('empty');
+const statusEl = document.getElementById('status');
+const genBtn = document.getElementById('gen');
+const clearBtn = document.getElementById('clear');
+const DEFAULT_CROP = 'auto';     // 导入时统一用自动裁剪；个别票可在列表里单独改
+const countEl = document.getElementById('countBadge');
+const previewEl = document.getElementById('preview');
+const pvMeta = document.getElementById('pvMeta');
+const btnSave = document.getElementById('btnSave');
+const btnOpen = document.getElementById('btnOpen');
+const btnFit = document.getElementById('btnFit');
+const btnRegen = document.getElementById('btnRegen');
+const outNameEl = document.getElementById('outName');
+
+// ── 输出文件名 ────────────────────────────────────────────────────────
+// 界面上手填（习惯写法：示例客户_10.26-10.30），不填用默认名。
+// 清洗：Windows 不允许 \ / : * ? " < > | 和控制字符，且结尾不能是点或空格。
+function safeName(s) {
+  return String(s || '')
+    .replace(/[\\/:*?"<>|\u0000-\u001f]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .replace(/^[.\s]+/, '')
+    .replace(/[.\s]+$/, '')
+    .slice(0, 80)
+    .trim();
+}
+const DEFAULT_OUT_NAME = '票据A4合并';
+function outFileName() {
+  return (safeName(outNameEl.value) || DEFAULT_OUT_NAME) + '.pdf';
+}
+// 改完名字不用重新生成：直接把新名字挂到当前的下载链接上
+function applyDownloadName() {
+  if (state.outputValid && btnSave.getAttribute('href')) {
+    btnSave.setAttribute('download', outFileName());
+  }
+}
+
+// 手改即生效，对已生成的结果也生效
+outNameEl.addEventListener('input', () => { applyDownloadName(); });
+outNameEl.addEventListener('keydown', (e) => { if (e.key === 'Enter') outNameEl.blur(); });
+outNameEl.addEventListener('blur', () => { outNameEl.value = safeName(outNameEl.value); applyDownloadName(); });
+
+// 「另存为」：弹系统保存框，文件名 = 界面上那个，目录由用户在框里选
+// 浏览器不给弹（老版本 / 被嵌在 iframe 里 / 权限被拒）就退回普通下载，不能让人拿不到文件
+function fallbackDownload() {
+  const url = btnSave.getAttribute('href');
+  if (!url) return;
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = outFileName();
+  a.style.display = 'none';
+  document.body.appendChild(a); a.click(); a.remove();
+}
+
+async function savePdfAs() {
+  const name = outFileName();
+  const types = [{ description: 'PDF 文件', accept: { 'application/pdf': ['.pdf'] } }];
+  let handle = null;
+  try {
+    handle = await window.showSaveFilePicker({ suggestedName: name, types });
+  } catch (err) {
+    if (err && err.name === 'AbortError') return;        // 用户取消
+  }
+  if (!handle) {
+    fallbackDownload();
+    setStatus('这个环境弹不出保存框，已改为直接下到浏览器下载目录。', 'err');
+    return;
+  }
+  try {
+    const w = await handle.createWritable();
+    await w.write(state.lastBytes);
+    await w.close();
+    setStatus(`✅ 已保存：${handle.name}`, 'ok');
+  } catch (err) {
+    setStatus('写入文件失败：' + ((err && err.message) || err), 'err');
+  }
+}
+const logTip = document.getElementById('logTip');
+const btnLog = document.getElementById('btnLog');
+// 统计面板 DOM 引用 —— 功能暂注释，后续优化再启用
+// const statsEl = document.getElementById('stats');
+// const statAmountEl = document.getElementById('statAmount');
+// const statCapEl = document.getElementById('statCap');
+// const statSubEl = document.getElementById('statSub');
+// const btnCsv = document.getElementById('btnCsv');
+
+// 左侧预览面板的「空状态」与重置
+const PV_EMPTY_HTML = `<div class="pv-empty">
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4"
+         stroke-linecap="round" stroke-linejoin="round">
+      <path d="M14 3H7a2 2 0 00-2 2v14a2 2 0 002 2h10a2 2 0 002-2V8l-5-5z"/>
+      <path d="M14 3v5h5"/>
+    </svg>
+    <div>生成后的 A4 会出现在这里</div>
+    <div class="em-sub">右侧添加票据 → 点「生成 A4 PDF」</div>
+  </div>`;
+
+function resetPreview() {
+  if (state.lastUrl) { try { URL.revokeObjectURL(state.lastUrl); } catch (e) {} state.lastUrl = null; }
+  state.outputValid = false;
+  previewEl.innerHTML = PV_EMPTY_HTML;
+  pvMeta.textContent = '尚未生成';
+  btnSave.removeAttribute('href');
+  btnSave.classList.add('is-disabled');
+  btnSave.setAttribute('aria-disabled', 'true');
+  btnOpen.hidden = true;
+  btnRegen.hidden = true;
+  btnFit.hidden = true;
+}
+
+// 文件或排版设置一变，旧 PDF 就不再代表当前结果：立刻失效，避免下载到旧内容
+function invalidateGeneratedOutput(reason) {
+  if (!state.lastUrl && !state.outputValid) return;
+  resetPreview();
+  pvMeta.textContent = '已失效';
+  if (reason) setStatus(reason);
+}
+
+// 生成锁：锁定期间禁止新增/删除/清空/改设置/排序，失败也必须解锁
+function setGenerating(on) {
+  state.generating = on;
+  document.body.classList.toggle('busy', on);
+  genBtn.disabled = on || state.files.length === 0;
+  genBtn.textContent = on ? '正在生成…' : '生成 A4 PDF';
+  clearBtn.disabled = on || state.files.length === 0;
+  btnRegen.disabled = on;
+  fileInput.disabled = on;
+  if (on) btnSave.classList.add('is-disabled');   // 生成中不允许再下旧的结果
+}
+
+// 下载按钮的点击拦截：失效或生成中一律不触发下载；
+// 能弹「另存为」的浏览器改走保存框（目录在框里自己选）
+btnSave.addEventListener('click', async (e) => {
+  if (state.generating) { e.preventDefault(); setStatus('正在生成，完成后即可下载。'); return; }
+  if (!state.outputValid || !btnSave.getAttribute('href')) {
+    e.preventDefault();
+    setStatus('当前没有可下载的结果，请先生成。', 'err');
+    return;
+  }
+  if (window.showSaveFilePicker && state.lastBytes) {
+    e.preventDefault();
+    await savePdfAs();
+  }
+});
+
+// 生成期间的一切修改操作统一在这里拦下，不依赖按钮的 disabled 样式
+function busyGate(what) {
+  if (!state.generating) return false;
+  setStatus(`正在生成，暂时不能${what}；本次生成完成后即可操作。`);
+  return true;
+}
+
+// 预览区：整页显示 / 适应宽度
+// 注意：浏览器内置 PDF 阅读器不会因为 iframe 变窄而重新自适应，必须重建 iframe 让它按新宽度重新排版
+let fitPage = false;
+function applyFit() {
+  if (!state.lastUrl) return;
+  const availW = previewEl.clientWidth - 24;
+  let w = '100%';
+  if (fitPage) {
+    // 可用高度 = 容器高 - 上下内边距 24 - PDF 自带工具栏约 42 - 页面上下留白约 58
+    const availH = previewEl.clientHeight - 124;
+    w = Math.round(Math.max(220, Math.min(availW, availH * 210 / 297))) + 'px';
+  }
+  previewEl.innerHTML = `<iframe src="${state.lastUrl}" title="A4 预览" style="width:${w};margin:0 auto"></iframe>`;
+}
+btnFit.addEventListener('click', () => {
+  fitPage = !fitPage;
+  btnFit.classList.toggle('on', fitPage);
+  btnFit.textContent = fitPage ? '适应宽度' : '整页显示';
+  applyFit();
+});
+let fitTimer = null;
+window.addEventListener('resize', () => {
+  if (!fitPage) return;
+  clearTimeout(fitTimer);
+  fitTimer = setTimeout(applyFit, 300);   // 防抖：窗口拖动时不要反复重建 iframe
+});
+
+// ── 进度条 + 运行时间 ─────────────────────────────
+const progEl = document.getElementById('prog');
+const progFill = document.getElementById('progFill');
+const progName = document.getElementById('progName');
+const progTime = document.getElementById('progTime');
+
+const prog = {
+  t0: 0,
+  timer: null,
+  active: false,
+  start(label) {
+    this.t0 = performance.now();
+    this.active = true;
+    progEl.classList.add('on');
+    progFill.classList.remove('err');
+    progFill.style.width = '0%';
+    progName.textContent = label || '准备中…';
+    progTime.textContent = '0.0 s';
+    clearInterval(this.timer);
+    // 单独计时器刷新秒表（渲染时主线程会卡，恢复后立刻对上真实耗时）
+    this.timer = setInterval(() => {
+      if (!this.active) return;
+      progTime.textContent = ((performance.now() - this.t0) / 1000).toFixed(1) + ' s';
+    }, 100);
+  },
+  set(pct, label) {
+    if (label !== undefined) progName.textContent = label;
+    progFill.style.width = Math.max(0, Math.min(100, pct)) + '%';
+  },
+  // 结束：停表、锁定最终耗时，返回 "x.x s"
+  stop(label, pct) {
+    this.active = false;
+    clearInterval(this.timer);
+    const sec = ((performance.now() - this.t0) / 1000).toFixed(1) + ' s';
+    progTime.textContent = sec;
+    if (label !== undefined) progName.textContent = label;
+    if (pct !== undefined) progFill.style.width = pct + '%';
+    return sec;
+  },
+  fail(label) {
+    this.active = false;
+    clearInterval(this.timer);
+    progTime.textContent = ((performance.now() - this.t0) / 1000).toFixed(1) + ' s';
+    progName.textContent = label || '生成失败';
+    progFill.classList.add('err');
+    progFill.style.width = '100%';
+  },
+  hide() {
+    this.active = false;
+    clearInterval(this.timer);
+    progEl.classList.remove('on');
+    progFill.classList.remove('err');
+    progFill.style.width = '0%';
+    progTime.textContent = '0.0 s';
+    progName.textContent = '';
+  }
+};
+
+// 让浏览器把当前进度画出来再继续干活（渲染/编码是同步重活）
+function nextFrame() {
+  return new Promise(r => requestAnimationFrame(() => setTimeout(r, 0)));
+}
+
+// pdf.js 资源装配：两种模式
+//   · 单文件版（window.__PDF_BUNDLE__ 存在）：worker 源码、CMap、标准字体全部内嵌在页面里，
+//     file:// 下浏览器禁止按路径加载它们，所以 worker 用 Blob URL 装配、字体数据直接从内存取。
+//   · 开发版：走 lib/ 相对路径，需经本地服务访问。
+const PDF_BUNDLE = window.__PDF_BUNDLE__ || null;
+
+function b64ToBytes(s) {
+  const bin = atob(s);
+  const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+}
+
+// 内存版 CMap / 标准字体读取器：接口与 pdf.js 的 DOM 版一致，fetch 直接从内嵌表取数据
+class MemCMapReaderFactory {
+  async fetch({ name }) {
+    const d = PDF_BUNDLE && PDF_BUNDLE.cmaps && PDF_BUNDLE.cmaps[name];
+    if (!d) throw new Error('缺少中文 CMap：' + name);
+    return { cMapData: b64ToBytes(d), compressionType: 1 };  // 1 = BINARY，即 .bcmap 打包格式
+  }
+}
+class MemStandardFontDataFactory {
+  async fetch({ filename }) {
+    const d = PDF_BUNDLE && PDF_BUNDLE.fonts && PDF_BUNDLE.fonts[filename];
+    if (!d) throw new Error('缺少标准字体数据：' + filename);
+    return b64ToBytes(d);
+  }
+}
+
+if (window.pdfjsLib) {
+  if (PDF_BUNDLE && PDF_BUNDLE.worker) {
+    // file:// 下不能 new Worker('lib/…')，改用 Blob URL（同源 blob，允许）
+    const u = URL.createObjectURL(new Blob([PDF_BUNDLE.worker], { type: 'text/javascript' }));
+    pdfjsLib.GlobalWorkerOptions.workerPort = new Worker(u);
+  } else {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = 'lib/pdf.worker.min.js';
+  }
+}
+
+function isPdfFile(f) {
+  return f.type === 'application/pdf' || f.name.toLowerCase().endsWith('.pdf');
+}
+function isPngFile(f) {
+  return f.type === 'image/png' || f.name.toLowerCase().endsWith('.png');
+}
+
+// ── 导入校验 ─────────────────────────────────────────
+const MAX_FILE_MB = 40;
+const SUPPORTED_IMG_EXT = ['png', 'jpg', 'jpeg', 'webp', 'bmp'];
+
+function extOf(name) {
+  const m = /\.([a-z0-9]+)$/i.exec(name || '');
+  return m ? m[1].toLowerCase() : '';
+}
+
+// 按「文件内容」判断真实类型：部分系统给空 MIME，光看扩展名也会被改名的文件骗到
+function sniffKind(f, buf) {
+  const b = new Uint8Array(buf);
+  const ext = extOf(f.name);
+  if (b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46) return 'pdf';           // %PDF
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image';         // PNG
+  if (b[0] === 0xff && b[1] === 0xd8) return 'image';                                            // JPEG
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46) return 'image';          // RIFF/WEBP
+  if (b[0] === 0x42 && b[1] === 0x4d) return 'image';                                            // BMP
+  if (ext === 'pdf' || f.type === 'application/pdf') throw new Error('PDF 内容已损坏，无法解析');
+  if (SUPPORTED_IMG_EXT.includes(ext) || /^image\//.test(f.type || '')) throw new Error('图片内容已损坏，无法打开');
+  throw new Error('不支持的文件类型' + (ext ? '（.' + ext + '）' : '') + '，只支持 PDF / PNG / JPG');
+}
+
+// 真正解码一次，坏图在这里就被拦下，不会等到生成时才失败
+async function probeImage(f) {
+  const url = URL.createObjectURL(f);
+  try { await loadImage(url); }
+  catch (e) { throw new Error('图片内容已损坏，无法打开'); }
+  finally { try { URL.revokeObjectURL(url); } catch (e) {} }
+}
+
+// 计算文件指纹用于去重：优先用内容 SHA-256（同一文件改名也能识别）；
+// 若环境不支持 crypto.subtle（如以 file:// 打开），退化为「文件名+大小+全量抽样哈希」。
+async function fingerprint(f, buf) {
+  try {
+    if (window.crypto && crypto.subtle && crypto.subtle.digest) {
+      const h = await crypto.subtle.digest('SHA-256', buf);
+      return 'sha256:' + Array.from(new Uint8Array(h)).map(b => b.toString(16).padStart(2, '0')).join('');
+    }
+  } catch (e) { /* 回退到下面的哈希 */ }
+  const bytes = new Uint8Array(buf);
+  let h = 2166136261 >>> 0;
+  const step = Math.max(1, Math.floor(bytes.length / 8192) || 1);
+  for (let i = 0; i < bytes.length; i += step) { h ^= bytes[i]; h = Math.imul(h, 16777619) >>> 0; }
+  return 'fnv:' + f.name + ':' + buf.byteLength + ':' + (h >>> 0).toString(16);
+}
+
+// 状态行：kind = 'ok' | 'err' | 省略
+function setStatus(text, kind) {
+  statusEl.textContent = text || '';
+  statusEl.classList.remove('ok', 'err');
+  if (kind) statusEl.classList.add(kind);
+}
+
+// 多页 PDF 拆出来的票，名字后面带页码，便于区分
+function itemLabel(it) {
+  return it.pageCount > 1 ? `${it.name}（第 ${it.page + 1} 页）` : it.name;
+}
+
+/* ===== 统计与金额功能：暂注释，后续优化再启用 =====
+// ── 金额转中文大写（财务规范）────────────────────────
+// 1234.50 → 壹仟贰佰叁拾肆元伍角整；100.05 → 壹佰元零伍分；0 → 零元整
+const _CN_DIGITS = '零壹贰叁肆伍陆柒捌玖';
+const _CN_U4 = ['', '拾', '佰', '仟'];
+const _CN_BIG = ['', '万', '亿', '万亿'];
+function _cnSection(n) {                 // 4 位一节（千位以内）
+  let s = '', zero = false;
+  const q = Math.floor(n / 1000), b = Math.floor(n / 100) % 10, sh = Math.floor(n / 10) % 10, g = n % 10;
+  if (q) { s += _CN_DIGITS[q] + '仟'; }
+  else if (s) zero = true;
+  if (b) { if (zero) { s += '零'; zero = false; } s += _CN_DIGITS[b] + '佰'; }
+  else if (s) zero = true;
+  if (sh) { if (zero) { s += '零'; zero = false; } s += _CN_DIGITS[sh] + '拾'; }
+  else if (s) zero = true;
+  if (g) { if (zero) s += '零'; s += _CN_DIGITS[g]; }
+  return s;
+}
+function _cnInt(num) {                   // 整数部分（含万/亿）
+  if (num === 0) return '零';
+  const secs = [];                        // 从低位到高位的 4 位分组
+  while (num > 0) { secs.push(num % 10000); num = Math.floor(num / 10000); }
+  let s = '', needZero = false;
+  for (let i = secs.length - 1; i >= 0; i--) {
+    const sec = secs[i];
+    if (sec === 0) { if (s !== '') needZero = true; continue; }
+    let part = _cnSection(sec);
+    if (needZero || (s !== '' && sec < 1000)) part = '零' + part;   // 节间补零
+    s += part + _CN_BIG[i];
+    needZero = false;
+  }
+  return s;
+}
+function toChineseUpper(amount) {
+  const n = Math.round((Number(amount) || 0) * 100);   // 转「分」
+  if (n <= 0) return '零元整';
+  const intPart = Math.floor(n / 100);
+  const jiao = Math.floor(n / 10) % 10;
+  const fen = n % 10;
+  let s = intPart > 0 ? (_cnInt(intPart) + '元') : '';
+  if (jiao === 0 && fen === 0) s += '整';
+  else {
+    if (jiao > 0) { s += _CN_DIGITS[jiao] + '角'; if (fen === 0 && intPart > 0) s += '整'; }
+    else if (intPart > 0) s += '零';
+    if (fen > 0) s += _CN_DIGITS[fen] + '分';
+  }
+  return s;
+}
+
+// ── 发票文本识别（金额/日期/发票号/项目名）────────────────
+// 学自参考项目 fpzs-main 的 expense-report-core.js：用 pdf.js 读文本层，正则 + 加权打分。
+// 扫描件 / 图片没有文本层，只能识别不出，由调用方如实标注。
+function _pickAmount(fullText, compact) {
+  const cands = [];
+  const add = (v, w) => { if (v > 0 && v < 100000000) cands.push({ v, w }); };
+  const scan = (src, reStr, w) => {
+    const re = new RegExp(reStr, 'g');
+    let m;
+    while ((m = re.exec(src)) !== null) add(parseFloat(m[1].replace(/,/g, '')), w);
+  };
+  for (const src of [fullText, compact]) {
+    // 价税合计(小写) 精确
+    scan(src, '价税合计\\s*[（(]\\s*小写\\s*[）)]\\s*[¥￥]?\\s*([\\d,]+\\.?\\d{0,2})', 96);
+    // 明确字段（行程单/火车票/部分发票）
+    scan(src, '支付金额\\s*[:：]?\\s*[¥￥]?\\s*([\\d,]+\\.?\\d{0,2})', 95);
+    scan(src, '票价\\s*[:：]?\\s*[¥￥]?\\s*([\\d,]+\\.\\d{2})', 95);
+    scan(src, '应付金额\\s*[:：]?\\s*[¥￥]?\\s*([\\d,]+\\.?\\d{0,2})', 94);
+    scan(src, '总金额\\s*[:：]?\\s*[¥￥]?\\s*([\\d,]+\\.?\\d{0,2})', 88);
+    // （小写）后「不带 ¥」的金额：数电发票价税合计常是这种（¥ 错乱到别处）
+    scan(src, '[（(]\\s*小写\\s*[）)]\\s*(\\d[\\d,]*\\.\\d{2})', 92);
+    // 全文 ¥ 金额（价税合计 = 金额 + 税额，通常是最大）
+    scan(src, '[¥￥]\\s*([\\d,]+\\.\\d{2})', 85);
+    // （小写）后「带 ¥」的金额：很可能是「金额(不含税)」而非价税合计，低置信
+    scan(src, '[（(]\\s*小写\\s*[）)]\\s*[¥￥]\\s*([\\d,]+\\.\\d{2})', 70);
+  }
+  if (cands.length) { cands.sort((a, b) => b.w - a.w || b.v - a.v); return cands[0].v; }
+  return null;
+}
+function _pickDate(fullText, compact) {
+  const pats = [
+    /开票日期\s*[:：]?\s*(\d{4})\s*[年\-./]\s*(\d{1,2})\s*[月\-./]\s*(\d{1,2})/,
+    /(\d{4})\s*年\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日/,
+  ];
+  for (const p of pats) {
+    let m = fullText.match(p);
+    if (!m) m = compact.match(p);
+    if (m) {
+      const y = +m[1], mo = +m[2], d = +m[3];
+      if (y >= 2015 && y <= 2035 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+        return `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      }
+    }
+  }
+  return null;
+}
+function _pickInvoiceNo(fullText, compact) {
+  let m = fullText.match(/发票号码\s*[:：]?\s*(\d{8,20})/);
+  if (!m) m = compact.match(/发票号码\s*[:：]?\s*(\d{8,20})/);
+  if (m) return m[1];
+  m = compact.match(/(?<!\d)(\d{20})(?!\d)/);       // 全电发票号是 20 位
+  if (m) return m[1];
+  return null;
+}
+function _pickItemName(fullText, compact, posItems) {
+  const plate = fullText.match(/([京津沪渝冀豫云辽黑湘皖鲁新苏浙赣鄂桂甘晋蒙陕吉闽贵粤川青藏琼宁])\s*([A-HJ-NP-Z][A-HJ-NP-Z0-9]{4,6})/);
+  // 铁路电子客票：识别起止站（按页面 x 坐标排序，左=出发、右=到达，不能用文本流顺序）
+  if (/铁路电子客票|中国铁路|12306/.test(compact)) {
+    const markers = posItems.filter(p => p.str === '站');
+    const names = [];
+    for (const mk of markers) {
+      const cand = posItems.filter(p => p !== mk && Math.abs(p.y - mk.y) < 5 && p.x < mk.x &&
+        /^[\u4e00-\u9fa5]{2,8}$/.test(p.str) && p.str !== '站')
+        .sort((a, b) => b.x - a.x)[0];
+      if (cand) names.push({ name: cand.str, x: cand.x });
+    }
+    names.sort((a, b) => a.x - b.x);
+    if (names.length >= 2) return `火车票 ${names[0].name}-${names[names.length - 1].name}`;
+    return '火车票';
+  }
+  // *项目名称* 包裹（通行费/客运/餐饮/住宿等）
+  const star = compact.match(/[*＊]\s*([^*＊\n]{1,30})\s*[*＊]/);
+  if (star) {
+    const name = star[1].trim();
+    if (name && !/税收分类编码|货物或应税劳务|服务名称|规格型号|单位|合计/.test(name)) {
+      return plate ? `${name} ${plate[1]}${plate[2]}` : name;
+    }
+  }
+  return plate ? plate[1] + plate[2] : null;
+}
+async function extractInvoiceData(doc, pageNum) {
+  const page = await doc.getPage((pageNum || 0) + 1);
+  const tc = await page.getTextContent();
+  const rawItems = (tc && tc.items) || [];
+  const posItems = [];
+  let fullText = '';
+  for (const t of rawItems) {
+    if (!t || !t.str) continue;
+    const s = t.str.trim();
+    if (!s) continue;
+    fullText += s + ' ';
+    if (t.transform) posItems.push({ str: s, x: t.transform[4], y: t.transform[5] });
+  }
+  if (!fullText.trim()) return { amount: null, date: null, invoiceNo: null, itemName: null, noText: true };
+  const compact = fullText.replace(/\s+/g, '');
+  return {
+    amount: _pickAmount(fullText, compact),
+    date: _pickDate(fullText, compact),
+    invoiceNo: _pickInvoiceNo(fullText, compact),
+    itemName: _pickItemName(fullText, compact, posItems),
+    noText: false
+  };
+}
+
+// 识别单张票，结果写回 it.inv（{ status, amount, date, invoiceNo, itemName, note }）
+async function recognizeItem(it) {
+  try {
+    if (!it.isPdf) {
+      it.inv = { status: 'error', note: '图片无文本层，识别不出金额' };
+      return;
+    }
+    const doc = await pdfDocOf(it);
+    const d = await extractInvoiceData(doc, it.page);
+    if (d.noText) {
+      it.inv = { status: 'error', note: '扫描件无文本层，识别不出' };
+    } else if (d.amount == null && d.invoiceNo == null && d.date == null) {
+      it.inv = { status: 'error', note: '未识别到金额/发票号', ...d };
+    } else {
+      it.inv = { status: 'done', amount: d.amount, date: d.date, invoiceNo: d.invoiceNo, itemName: d.itemName, note: null };
+    }
+  } catch (e) {
+    it.inv = { status: 'error', note: '识别失败' };
+  }
+}
+
+// 识别队列：像缩略图一样后台逐张跑，不阻塞界面；每张完成就刷新一次统计
+let recogQueue = Promise.resolve();
+function scheduleRecog() {
+  const todo = state.files.filter(it => !it.inv);
+  if (!todo.length) return;
+  todo.forEach(it => { it.inv = { status: 'loading' }; });
+  renderStats();
+  recogQueue = recogQueue.then(async () => {
+    for (const it of todo) {
+      if (!state.files.includes(it)) continue;   // 排队期间被删了
+      await recognizeItem(it);
+      renderStats();
+    }
+  });
+}
+
+// 统计面板：已识别张数 + 合计 + 中文大写 + 识别进度
+function renderStats() {
+  const n = state.files.length;
+  if (!n) { statsEl.hidden = true; btnCsv.disabled = true; return; }
+  statsEl.hidden = false;
+  let total = 0, withAmount = 0, pending = 0, failed = 0;
+  for (const it of state.files) {
+    const inv = it.inv;
+    if (!inv || inv.status === 'loading') { pending++; continue; }
+    if (inv.status === 'error') { failed++; continue; }
+    if (inv.amount != null) { total += inv.amount; withAmount++; }
+  }
+  statAmountEl.textContent = `合计 ¥${total.toFixed(2)}`;
+  statCapEl.textContent = total > 0 ? toChineseUpper(total) : '';
+  const parts = [];
+  if (withAmount) parts.push(`${withAmount} 张有金额`);
+  if (failed) parts.push(`${failed} 张识别不出`);
+  if (pending) parts.push(`${pending} 张识别中`);
+  statSubEl.textContent = parts.join(' · ');
+  btnCsv.disabled = state.generating;
+}
+
+// 导出一份报销清单 CSV（文件名、发票号、金额、日期、项目名），金额/日期列不加引号便于 Excel 求和
+function exportCsv() {
+  const lines = [];
+  let total = 0, hasAmount = false;
+  for (const it of state.files) {
+    const inv = it.inv || {};
+    const amount = (inv.status === 'done' && inv.amount != null) ? inv.amount : null;
+    if (amount != null) { total += amount; hasAmount = true; }
+    lines.push([itemLabel(it), inv.invoiceNo || '', amount != null ? amount.toFixed(2) : '', inv.date || '', inv.itemName || '']);
+  }
+  const q = s => `"${String(s).replace(/"/g, '""')}"`;
+  const csvLines = [['文件名', '发票号', '金额', '开票日期', '项目名称'].map(q).join(',')];
+  for (const c of lines) csvLines.push([q(c[0]), q(c[1]), c[2] || '', c[3] || '', q(c[4])].join(','));
+  csvLines.push([q('合计'), '', hasAmount ? total.toFixed(2) : '', '', ''].join(','));
+  const blob = new Blob(['\uFEFF' + csvLines.join('\r\n')], { type: 'text/csv;charset=utf-8' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url; a.download = '票据清单.csv';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setStatus(`已导出 ${state.files.length} 张票据清单${hasAmount ? `，合计 ¥${total.toFixed(2)}` : ''}。`, 'ok');
+}
+
+btnCsv.addEventListener('click', () => {
+  if (state.generating) return;
+  if (!state.files.length) { setStatus('先添加票据再导出。', 'err'); return; }
+  const pending = state.files.filter(it => !it.inv || it.inv.status === 'loading');
+  if (pending.length) {
+    setStatus(`还有 ${pending.length} 张正在识别，稍候片刻再导出以获得完整清单。`, 'err');
+    return;
+  }
+  exportCsv();
+});
+*/
+
+// 导入串行化：连续拖入两批文件时，后一批必须等前一批登记完指纹再判断重复
+let importChain = Promise.resolve();
+
+function addFiles(fileList) {
+  const job = importChain.then(() => doAddFiles(fileList));
+  importChain = job.catch(() => {});     // 单批失败不阻断后续批次
+  return job;
+}
+
+async function doAddFiles(fileList) {
+  if (state.generating) { setStatus('正在生成，请等本次完成后再添加文件。', 'err'); return; }
+  if (state.importing) return;            // 双保险，正常情况下由 importChain 串行
+  state.importing = true;
+  const crop = DEFAULT_CROP;
+  // 本工具自己产出的 PDF 可能就在这个文件夹里，导入时要认出来跳过
+  const ownBaseNames = [DEFAULT_OUT_NAME, safeName(outNameEl.value)].filter(Boolean);
+  let added = 0, dup = 0, multiPage = 0, refilled = 0, skipOut = 0;
+  const fails = [];
+
+  try {
+    for (const f of fileList) {
+      try {
+        if (f.size > MAX_FILE_MB * 1024 * 1024) {
+          throw new Error(`文件超过 ${MAX_FILE_MB} MB，建议先压缩或拆分后再导入`);
+        }
+        // 上次生成的成品常常和源票放在同一个文件夹里，整夹拖进来会把自己的输出
+        // 当成票据再排一遍（4 页 A4 被塞进一张纸，糊成一团）。
+        // 按「默认名 / 当前界面上的文件名」两种可能的名字挡掉；
+        // 用整名比对（含浏览器自动加的「 (1)」后缀），避免误伤名字里恰好带这几个字的票。
+        if (ownBaseNames.some(n => {
+          const base = f.name.replace(/\.pdf$/i, '');
+          return base === n || base.startsWith(n + ' (');
+        })) { skipOut++; continue; }
+        const buf = await f.arrayBuffer();
+        if (!buf || !buf.byteLength) throw new Error('文件是空的');
+        const kind = sniffKind(f, buf);
+        const fp = await fingerprint(f, buf);
+
+        // 去重到「页」：同一 PDF 缺哪页补哪页，一页不缺才算重复文件
+        const have = new Set(state.files.filter(it => it.fp === fp).map(it => it.page));
+
+        if (kind === 'pdf') {
+          const probe = { isPdf: true, data: new Uint8Array(buf), _doc: null };
+          let pages;
+          try { pages = (await pdfDocOf(probe)).numPages || 1; }
+          catch (e) { throw new Error('PDF 无法解析，可能已损坏或被加密'); }
+
+          const missing = [];
+          for (let k = 0; k < pages; k++) if (!have.has(k)) missing.push(k);
+          if (!missing.length) { dup++; continue; }
+          if (have.size) refilled++;
+
+          for (const k of missing) {
+            state.files.push({
+              name: f.name, isPdf: true, isPng: false,
+              data: probe.data, _doc: probe._doc,   // 整份 PDF 只存一份、只解析一次
+              crop, fp, page: k, pageCount: pages,
+              rot: 0, thumb: null, thumbState: 'pending', ratio: 0, bad: null, inv: null,
+              url: URL.createObjectURL(f)
+            });
+          }
+          added += missing.length;
+          if (pages > 1) multiPage += missing.length;
+        } else {
+          if (have.size) { dup++; continue; }
+          await probeImage(f);
+          state.files.push({
+            name: f.name, isPdf: false, isPng: isPngFile(f),
+            data: new Uint8Array(buf), _doc: null,
+            crop, fp, page: 0, pageCount: 1,
+            rot: 0, thumb: null, thumbState: 'pending', ratio: 0, bad: null, inv: null,
+            url: URL.createObjectURL(f)
+          });
+          added++;
+        }
+      } catch (err) {
+        fails.push(`${f.name}（${(err && err.message) || '读取失败'}）`);
+      }
+    }
+  } finally {
+    state.importing = false;
+    fileInput.value = '';
+  }
+
+  render();
+
+  if (added || dup || refilled || skipOut || fails.length) {
+    const parts = [];
+    if (added) parts.push(`已添加 ${added} 张票据`);
+    if (multiPage) parts.push(`其中 ${multiPage} 张来自多页 PDF`);
+    if (refilled) parts.push(`补回 ${refilled} 个文件此前被删掉的页`);
+    if (dup) parts.push(`跳过 ${dup} 个重复文件`);
+    if (skipOut) parts.push(`跳过 ${skipOut} 份本工具上次生成的成品`);
+    if (fails.length) {
+      const show = fails.slice(0, 3).join('、');
+      parts.push(`${fails.length} 个文件未导入：${show}${fails.length > 3 ? ` 等 ${fails.length} 个` : ''}`);
+    }
+    // 有成功导入就按普通提示，全是失败才标红
+    setStatus(parts.join('，') + '。', added ? undefined : 'err');
+    prog.hide();                 // 列表变了，上次的进度/耗时已无意义
+  }
+  if (added) invalidateGeneratedOutput('文件列表已改变，请重新生成。');
+  scheduleThumbs();              // 后台逐张补缩略图，不阻塞界面
+  // scheduleRecog();            // 统计功能已注释，后续优化再启用
+}
+
+fileInput.addEventListener('change', (e) => addFiles(e.target.files));
+
+// 只有「从外面拖文件进来」才显示全屏提示；列表内排序拖动不触发
+function isFileDrag(e) {
+  const dt = e.dataTransfer;
+  if (!dt) return false;
+  if (dt.types && Array.prototype.indexOf.call(dt.types, 'Files') >= 0) return true;
+  return !!(dt.files && dt.files.length);
+}
+['dragenter', 'dragover'].forEach(ev =>
+  document.addEventListener(ev, (e) => {
+    if (!isFileDrag(e)) return;          // 内部排序拖拽，放过
+    e.preventDefault();
+    if (!state.generating) document.body.classList.add('drag');
+  }));
+document.addEventListener('dragleave', (e) => {
+  if (e.relatedTarget === null) document.body.classList.remove('drag');
+});
+document.addEventListener('drop', (e) => {
+  document.body.classList.remove('drag');
+  if (!isFileDrag(e)) return;            // 内部排序的 drop 由列表自己处理
+  e.preventDefault();
+  if (state.generating) { setStatus('正在生成，请等本次完成后再添加文件。', 'err'); return; }
+  if (e.dataTransfer.files.length) addFiles(e.dataTransfer.files);
+});
+
+function render() {
+  listEl.innerHTML = '';
+  state.files.forEach((it, i) => {
+    const card = document.createElement('div');
+    card.className = 'file-item' + (it.bad ? ' is-bad' : '');
+    card.dataset.i = i;
+    card.draggable = true;              // 拖动整行即可调整顺序，序号就是最终输出顺序
+
+    // 缩略图显示的是「裁剪后」的样子，方便一眼确认裁得对不对
+    let thumb;
+    if (it.thumb) thumb = `<img src="${it.thumb}" alt="">`;
+    else if (it.thumbState === 'error') thumb = '读取失败';
+    else thumb = '…';
+
+    const tag = it.ratio
+      ? (it.ratio >= 1 ? '横版 ' : '竖版 ') + it.ratio.toFixed(2) + ' : 1'
+      : '分析中…';
+
+    // 多页 PDF 拆出来的票，标出它来自原文件的第几页
+    const pgTag = it.pageCount > 1
+      ? `<span class="pg">第 ${it.page + 1}/${it.pageCount} 页</span>` : '';
+
+    // 识别结果标签 —— 统计功能已注释，暂不显示金额/日期
+    let amtTag = '';
+    // if (it.inv && it.inv.status === 'done' && it.inv.amount != null) {
+    //   amtTag = `<span class="amt">¥${it.inv.amount.toFixed(2)}</span>` +
+    //     (it.inv.date ? `<span class="date">${it.inv.date}</span>` : '');
+    // } else if (it.inv && it.inv.status === 'error') {
+    //   amtTag = `<span class="amt none" title="${it.inv.note || ''}">${it.inv.note || '识别不出'}</span>`;
+    // } else if (it.inv && it.inv.status === 'loading') {
+    //   amtTag = `<span class="amt none">识别中…</span>`;
+    // }
+
+    card.innerHTML = `
+      <span class="grip" title="拖动调整顺序">
+        <svg viewBox="0 0 8 14" width="8" height="14" fill="currentColor">
+          <circle cx="2" cy="2" r="1.15"/><circle cx="6" cy="2" r="1.15"/>
+          <circle cx="2" cy="7" r="1.15"/><circle cx="6" cy="7" r="1.15"/>
+          <circle cx="2" cy="12" r="1.15"/><circle cx="6" cy="12" r="1.15"/>
+        </svg>
+      </span>
+      <div class="thumb" title="点一下 = 顺时针转 90°（自动摆正后仍歪、或转反了，用它调回来）"><span class="idx">${i + 1}</span>${thumb}</div>
+      <div class="meta">
+        <div class="name"></div>
+        <div class="ftags">
+          <select class="crop" data-i="${i}" title="单张裁剪方式">
+            <option value="auto"${it.crop==='auto'?' selected':''}>自动裁切</option>
+            <option value="none"${it.crop==='none'?' selected':''}>不裁剪</option>
+            <option value="top"${it.crop==='top'?' selected':''}>上半</option>
+            <option value="bottom"${it.crop==='bottom'?' selected':''}>下半</option>
+            <option value="left"${it.crop==='left'?' selected':''}>左半</option>
+            <option value="right"${it.crop==='right'?' selected':''}>右半</option>
+          </select>
+          ${pgTag}
+          ${amtTag}
+          <span>${tag}</span>
+        </div>
+      </div>
+      <button class="del" data-i="${i}" title="移除">×</button>`;
+    card.querySelector('.name').textContent = it.name;   // 用 textContent 防注入
+    listEl.appendChild(card);
+  });
+
+  const n = state.files.length;
+  countEl.textContent = n;
+  emptyEl.style.display = n ? 'none' : 'block';
+  genBtn.disabled = state.generating || n === 0;
+  clearBtn.disabled = state.generating || n === 0;
+  // renderStats();   // 统计功能已注释，后续优化再启用
+}
+
+// 为卡片生成「裁剪后」的缩略图（限宽渲染，速度快）
+async function renderThumb(it) {
+  try {
+    const src = await fileToCanvas(it, 720);
+    const proc = processCanvas(src, it.crop, it.rot);   // 缩略图 = 裁剪 + 摆正后的真实票面
+    it.ratio = proc.canvas.width / proc.canvas.height;
+    const TW = 150;
+    const TH = Math.max(1, Math.round(TW * proc.canvas.height / proc.canvas.width));
+    const c = document.createElement('canvas');
+    c.width = TW; c.height = TH;
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, TW, TH);
+    ctx.drawImage(proc.canvas, 0, 0, TW, TH);
+    it.thumb = c.toDataURL('image/jpeg', 0.82);
+    it.thumbState = 'ready';
+  } catch (e) {
+    console.warn('[缩略图] 生成失败：', it.name, e);
+    it.thumbState = 'error';
+  }
+  render();
+}
+
+// 串行队列：逐个补缩略图，避免同时渲染多份 PDF 把页面卡死
+let thumbQueue = Promise.resolve();
+function queueThumbs() {
+  const todo = state.files.filter(it => it.thumbState === 'pending');
+  if (!todo.length) return;
+  todo.forEach(it => { it.thumbState = 'loading'; });
+  render();
+  thumbQueue = thumbQueue.then(async () => {
+    for (const it of todo) {
+      if (!state.files.includes(it)) continue;    // 排队期间被删掉了
+      await renderThumb(it);
+    }
+  });
+}
+
+// 防抖：连续切换裁剪时只跑最后一次，不做无谓重复渲染
+let thumbTimer = null;
+function scheduleThumbs() {
+  clearTimeout(thumbTimer);
+  thumbTimer = setTimeout(queueThumbs, 120);
+}
+
+listEl.addEventListener('change', (e) => {
+  if (e.target.classList.contains('crop')) {
+    if (busyGate('修改裁剪方式')) { render(); return; }
+    const it = state.files[+e.target.dataset.i];
+    if (!it) return;
+    if (it.crop === e.target.value) return;
+    it.crop = e.target.value;
+    it.thumb = null;                       // 裁剪变了，缩略图重画
+    it.thumbState = 'pending';
+    render();
+    scheduleThumbs();
+    invalidateGeneratedOutput('单张裁剪已修改，请重新生成。');
+  }
+});
+
+// 裁切线、留胶边：任何一项变了都让旧结果失效
+['cutline', 'glueLeft'].forEach(id => {
+  const el = document.getElementById(id);
+  if (!el) return;
+  el.addEventListener('change', () => {
+    if (busyGate('修改排版设置')) { el.blur(); return; }
+    invalidateGeneratedOutput('排版设置已更改，请重新生成。');
+  });
+});
+// 释放某个条目占用的资源；同一 PDF 的多页共用一份文档，最后一页移除时才销毁
+function releaseItem(it, stillUsed) {
+  try { URL.revokeObjectURL(it.url); } catch (e) {}
+  if (it._doc && !stillUsed) {
+    it._doc.then(d => d.destroy()).catch(() => {});
+    it._doc = null;
+  }
+}
+listEl.addEventListener('click', (e) => {
+  // 点缩略图 = 顺时针转 90°：自动摆正没判对的票，用这个手动转回来
+  const th = e.target.closest && e.target.closest('.thumb');
+  if (th) {
+    if (busyGate('旋转票据')) return;
+    const i = +th.closest('.file-item').dataset.i;
+    const it = state.files[i];
+    if (!it) return;
+    it.rot = ((Number(it.rot) || 0) + 90) % 360;
+    it.thumb = null;
+    it.thumbState = 'pending';
+    render();
+    scheduleThumbs();
+    invalidateGeneratedOutput('已旋转 1 张票据，请重新生成。');
+    return;
+  }
+  if (e.target.classList.contains('del')) {
+    if (busyGate('删除票据')) return;
+    const i = +e.target.dataset.i;
+    const it = state.files[i];
+    if (!it) return;
+    state.files.splice(i, 1);
+    releaseItem(it, state.files.some(o => o._doc && o._doc === it._doc));
+    prog.hide();
+    render();
+    invalidateGeneratedOutput('已删除 1 张票据，请重新生成。');
+  }
+});
+
+// ── 拖拽排序：列表顺序就是最终输出顺序 ──────────────
+let dragFrom = -1;
+listEl.addEventListener('dragstart', (e) => {
+  const card = e.target.closest && e.target.closest('.file-item');
+  if (!card) return;
+  if (busyGate('调整顺序')) { e.preventDefault(); return; }
+  // 下拉框、删除按钮上的拖动交给它们自己处理
+  if (e.target.closest('select,button,a,input')) { e.preventDefault(); return; }
+  dragFrom = +card.dataset.i;
+  card.classList.add('dragging');
+  try {
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', String(dragFrom));
+  } catch (err) { /* 部分浏览器只读 */ }
+});
+listEl.addEventListener('dragover', (e) => {
+  if (dragFrom < 0) return;
+  const card = e.target.closest && e.target.closest('.file-item');
+  if (!card) return;
+  e.preventDefault();
+  e.dataTransfer.dropEffect = 'move';
+  [...listEl.querySelectorAll('.drag-over')].forEach(el => el.classList.remove('drag-over'));
+  if (+card.dataset.i !== dragFrom) card.classList.add('drag-over');
+});
+listEl.addEventListener('dragleave', (e) => {
+  const card = e.target.closest && e.target.closest('.file-item');
+  if (card) card.classList.remove('drag-over');
+});
+listEl.addEventListener('drop', (e) => {
+  if (dragFrom < 0) return;
+  const card = e.target.closest && e.target.closest('.file-item');
+  if (!card) return;
+  e.preventDefault();
+  e.stopPropagation();                       // 别让全局 drop（添加文件）再吃一次
+  const to = +card.dataset.i;
+  if (to !== dragFrom && to >= 0 && to < state.files.length) {
+    const [moved] = state.files.splice(dragFrom, 1);
+    state.files.splice(to, 0, moved);
+    render();
+    invalidateGeneratedOutput('顺序已调整，请重新生成。');
+  }
+  dragFrom = -1;
+});
+listEl.addEventListener('dragend', () => {
+  dragFrom = -1;
+  [...listEl.querySelectorAll('.dragging,.drag-over')].forEach(el =>
+    el.classList.remove('dragging', 'drag-over'));
+});
+
+genBtn.addEventListener('click', generate);
+btnRegen.addEventListener('click', generate);
+btnOpen.addEventListener('click', () => { if (state.lastUrl) window.open(state.lastUrl, '_blank'); });
+
+// 清除当前已有文件（释放预览 URL、清空列表与生成结果）
+clearBtn.addEventListener('click', () => {
+  if (!state.files.length) return;
+  if (busyGate('清空列表')) return;
+  const docs = new Set(state.files.map(it => it._doc).filter(Boolean));
+  state.files.forEach(it => { try { URL.revokeObjectURL(it.url); } catch (e) {} });
+  docs.forEach(d => d.then(x => x.destroy()).catch(() => {}));
+  state.files = [];
+  outNameEl.value = '';            // 清空后重新开始，文件名回到默认
+  setStatus('');
+  prog.hide();
+  resetPreview();
+  render();
+});
+
+// 项目信息：一个输入框同时决定「PDF 文件名」和「裁切线上的标注」，
+// 记住上次填的（同一批票重跑时不用重打），改完让旧结果失效。
+try {
+  const savedProject = localStorage.getItem('ticket.project');
+  if (savedProject) outNameEl.value = savedProject;
+} catch (e) { /* 隐私模式下 localStorage 不可用，忽略即可 */ }
+outNameEl.addEventListener('change', () => {
+  try { localStorage.setItem('ticket.project', safeName(outNameEl.value)); } catch (e) {}
+  if (busyGate('修改项目信息')) return;
+  invalidateGeneratedOutput('项目信息已更改（文件名与裁切线标注都会变），请重新生成。');
+});
+
+// 左侧留胶边是本机的固定习惯，记住选择，下次打开不用重设
+const glueEl = document.getElementById('glueLeft');
+try {
+  const saved = localStorage.getItem('ticket.glueLeft');
+  if (saved && [...glueEl.options].some(o => o.value === saved)) glueEl.value = saved;
+} catch (e) { /* 隐私模式下 localStorage 不可用，忽略即可 */ }
+glueEl.addEventListener('change', () => {
+  try { localStorage.setItem('ticket.glueLeft', glueEl.value); } catch (e) {}
+});
+
+function loadImage(url) {
+  return new Promise((res, rej) => {
+    const im = new Image();
+    im.onload = () => res(im);
+    im.onerror = rej;
+    im.src = url;
+  });
+}
+
+// 把文件（PDF 或图片）渲染成 canvas
+// maxWidth：传了就限宽渲染（缩略图用，快）；不传则按 200 DPI 全量渲染（生成用）
+// 同一文件的所有页共用一份解析结果，避免多页 PDF 被反复解析
+function pdfDocOf(it) {
+  if (!it._doc) {
+    const params = { data: it.data.slice(0) };
+    if (PDF_BUNDLE) {
+      // 单文件版：CMap 与标准字体从内存取，不让 worker 自己去 fetch（file:// 下必失败）
+      params.cMapUrl = 'mem/';
+      params.cMapPacked = true;
+      params.standardFontDataUrl = 'mem/';
+      params.CMapReaderFactory = MemCMapReaderFactory;
+      params.StandardFontDataFactory = MemStandardFontDataFactory;
+      params.useWorkerFetch = false;
+    } else {
+      // 中文 CMap（STSong-Light/UniGB-UCS2-H 等非内嵌中文字体必需，否则文字会静默丢失）
+      params.cMapUrl = 'lib/cmaps/';
+      params.cMapPacked = true;
+      // 非内嵌标准字体（如 CourierNewPSMT）所需
+      params.standardFontDataUrl = 'lib/standard_fonts/';
+    }
+    it._doc = pdfjsLib.getDocument(params).promise;
+  }
+  return it._doc;
+}
+
+async function fileToCanvas(file, maxWidth) {
+  if (file.isPdf) {
+    if (!window.pdfjsLib) throw new Error('PDF 组件未加载');
+    const doc = await pdfDocOf(file);
+    // 多页 PDF 在添加时已按页拆成多张票，file.page 表示自己属于第几页
+    const page = await doc.getPage((file.page || 0) + 1);
+    const base = page.getViewport({ scale: 1 });
+    const K = maxWidth ? Math.min(maxWidth / base.width, 4) : (200 / 72);  // 约 200 DPI
+    const vp = page.getViewport({ scale: K });
+    const c = document.createElement('canvas');
+    c.width = Math.ceil(vp.width); c.height = Math.ceil(vp.height);
+    await page.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+    return c;
+  } else {
+    const im = await loadImage(file.url);
+    let w = im.naturalWidth, h = im.naturalHeight;
+    if (maxWidth && w > maxWidth) { h = Math.round(h * maxWidth / w); w = maxWidth; }
+    const c = document.createElement('canvas');
+    c.width = w; c.height = h;
+    c.getContext('2d').drawImage(im, 0, 0, w, h);
+    return c;
+  }
+}
+
+// 自动裁切：识别虚线裁剪线（如滴滴行程单顶部的虚线），裁到"虚线以下的主体"，
+// 排除底部页码等远离主体的内容；若没有虚线，则退化为"裁掉四周白边"。
+// 返回 { canvas, box }：canvas 是裁剪后的图，box 是它在「源图坐标」里的矩形 {x,y,w,h}，
+// 供矢量嵌入时换算成 CropBox（PDF 磅坐标）。
+// （像素级分析在缩小图上进行，速度快且不受 DPI 影响。）
+function autoCropCanvas(src) {
+  const AW = 700;
+  const AH = Math.max(1, Math.round(AW * src.height / src.width));
+  const wc = document.createElement('canvas');
+  wc.width = AW; wc.height = AH;
+  const wctx = wc.getContext('2d');
+  wctx.drawImage(src, 0, 0, AW, AH);
+  let data;
+  try { data = wctx.getImageData(0, 0, AW, AH).data; }
+  catch (e) { return { canvas: src, box: null }; } // 极端情况下读取失败就不裁
+
+  const W = AW, H = AH;
+  const dark = new Int32Array(H), runs = new Int32Array(H);
+  const fx = new Int32Array(H).fill(-1), lx = new Int32Array(H).fill(-1);
+  for (let y = 0; y < H; y++) {
+    let d = 0, r = 0, f = -1, l = -1, prev = false;
+    const base = y * W * 4;
+    for (let x = 0; x < W; x++) {
+      const i = base + x * 4;
+      const lum = (data[i] * 299 + data[i + 1] * 587 + data[i + 2] * 114) / 1000;
+      // 阈值要足够宽容：铁路电子客票的淡蓝底纹亮度约 235，若按 232 判会被当成“空白”，
+      // 导致票面内部的淡蓝空隙被误认为主体结束、把下半张票裁掉。纯白(255)仍算空白。
+      const dk = lum < 246;
+      if (dk) { d++; if (f < 0) f = x; l = x; if (!prev) r++; }
+      prev = dk;
+    }
+    dark[y] = d; runs[y] = r; fx[y] = f; lx[y] = l;
+  }
+
+  // 1) 找虚线裁剪线：多个短划段、横跨大半页宽、且上下留白（孤立）
+  const cands = [];
+  for (let y = Math.floor(H * 0.03); y < Math.floor(H * 0.45); y++) {
+    if (fx[y] < 0) continue;
+    const span = lx[y] - fx[y];
+    if (runs[y] >= 20 && span >= 0.70 * W && dark[y] >= 0.12 * W && dark[y] <= 0.80 * W) {
+      // 孤立性判定必须看“墨迹量”，不能只看 runs：
+      // 表格的整条实线边框只算 1 段，反而比虚线更“稀疏”，
+      // 加上下相邻行也常是小段文字 → 会把发票的“合计”行误判成虚线，把上半张裁掉。
+      // 真正的裁切虚线一定压在留白里，上下几行几乎无墨。
+      let nInk = 0;
+      const D = Math.max(3, Math.round(H * 0.008));
+      for (let d = 3; d <= D; d++) {
+        if (y - d >= 0 && dark[y - d] > nInk) nInk = dark[y - d];
+        if (y + d < H  && dark[y + d] > nInk) nInk = dark[y + d];
+      }
+      if (nInk < W * 0.05) cands.push(y);
+    }
+  }
+  let ycut = null;
+  if (cands.length) {
+    const y0 = cands[0];
+    const ys = cands.filter(c => Math.abs(c - y0) <= 6);
+    ycut = Math.round(ys.reduce((a, b) => a + b, 0) / ys.length);
+  }
+
+  const thr = Math.max(2, Math.round(W * 0.0015));
+  const G = Math.round(0.06 * H);
+
+  // 2a) 虚线合理性保护：若虚线下方几乎没有内容，视为误判，不做虚线裁切
+  if (ycut !== null) {
+    let lastInkOverall = -1;
+    for (let y = H - 1; y > ycut; y--) { if (dark[y] > thr) { lastInkOverall = y; break; } }
+    if (lastInkOverall < 0 || (lastInkOverall - ycut) < 0.18 * H) ycut = null;
+  }
+
+  // 2b/3) 主体上下边界
+  //   有虚线（滴滴行程单）：从虚线下方开始，遇到大段空白即结束 → 自动排除底部页码
+  //   无虚线（铁路电子客票等，整页本身就是票面）：只取真实墨迹范围，绝不在中间截断
+  let top, bottom;
+  const thr0 = Math.max(3, Math.round(W * 0.002));
+  if (ycut !== null) {
+    top = ycut + Math.max(3, Math.round(0.004 * H));
+    // 虚线下面往往还空着十几毫米才到标题（滴滴行程单上方的广告区），
+    // 这段空白不该算进票面：否则每张票顶上都顶着 20mm 白边，两张叠一页白扔 40mm 纸。
+    // 注意虚线本身有好几行粗，得连虚线一起跳过——判据是“墨迹有没有厚度”：
+    // 虚线只有一两行，正文（标题/表格）连续有墨 2mm 以上。
+    const thick = Math.max(4, Math.round(0.006 * H));
+    let t1 = top;
+    while (t1 < H) {
+      if (dark[t1] <= thr) { t1++; continue; }
+      let n = 0;
+      while (t1 + n < H && dark[t1 + n] > thr) n++;
+      if (n >= thick) break;                 // 够厚 = 正文，就停这儿
+      t1 += n;                               // 太薄 = 还是虚线/细线，整段跳过
+    }
+    if (t1 < H && (t1 - top) < 0.25 * H) top = t1;
+    let lastInk = -1;
+    bottom = H - 1;
+    for (let y = top; y < H; y++) {
+      if (dark[y] > thr) {
+        if (lastInk >= 0 && (y - lastInk) > G) { bottom = lastInk; break; }
+        lastInk = y;
+      }
+    }
+    if (lastInk >= 0 && bottom === H - 1) bottom = lastInk;
+  } else {
+    top = 0; bottom = H - 1;
+    for (let y = 0; y < H; y++) { if (dark[y] > thr0) { top = y; break; } }
+    for (let y = H - 1; y >= 0; y--) { if (dark[y] > thr0) { bottom = y; break; } }
+    // 没有虚线也不能一路取到页面最后一行墨迹：底部的“页码 1/1”会把票面撑到整页高，
+    // 打出来票只占纸上三分之一。但也不能一遇到空白就截断——宽表格中间常有 1cm 以上的
+    // 空隙，一刀下去表格就只剩半截。所以：先找第一个「12mm 以上的空白」，
+    // 只有当它下面剩下的墨迹少到只是页码/水印（不足全页 3%）时，才在这里截断。
+    const pxPerMM = W / (src.width * 25.4 / 200);
+    const GAP = Math.max(6, Math.round(12 * pxPerMM));
+    let totalInk = 0;
+    for (let y = top; y <= bottom; y++) totalInk += dark[y];
+    let lastInk = top;
+    for (let y = top; y <= bottom; y++) {
+      if (dark[y] > thr) { lastInk = y; continue; }
+      if (y - lastInk > GAP) {
+        let rest = 0;
+        for (let k = lastInk + 1; k <= bottom; k++) rest += dark[k];
+        if (rest < Math.max(totalInk * 0.03, 30)) bottom = lastInk;
+        break;
+      }
+    }
+  }
+
+  // 4) 左右边界（在主体区间内）
+  let minx = W, maxx = 0;
+  for (let y = top; y <= bottom; y++) {
+    if (fx[y] >= 0) { if (fx[y] < minx) minx = fx[y]; if (lx[y] > maxx) maxx = lx[y]; }
+  }
+  if (maxx <= minx) { minx = 0; maxx = W - 1; }
+
+  // 整页本身就是票面（内容铺满 ≥97% 宽高，如铁路电子客票）：不裁，原样返回，避免白裁和二次重绘
+  if (ycut === null &&
+      (maxx - minx + 1) >= 0.97 * W &&
+      (bottom - top + 1) >= 0.97 * H) return { canvas: src, box: null };
+
+  const mx = Math.max(4, Math.round(0.012 * W));
+  const myTop = Math.max(4, Math.round(0.012 * H));
+  const myBot = Math.max(6, Math.round(0.018 * H));
+  let x0 = Math.max(0, minx - mx), x1 = Math.min(W, maxx + mx);
+  // 有虚线时 top 已经指向“虚线下方第一行真正的内容”，不再按 ycut 取，
+  // 免得多留一段空白（myTop 只留 1.2% 的呼吸位）
+  let y0 = Math.max(0, top - myTop);
+  let y1 = Math.min(H, bottom + myBot);
+  if (y1 - y0 < 10) { y0 = 0; y1 = H; }
+
+  // 映射回原图坐标并裁剪
+  const sx = src.width / W, sy = src.height / H;
+  const cx = Math.round(x0 * sx), cy = Math.round(y0 * sy);
+  const cw = Math.max(1, Math.round((x1 - x0) * sx));
+  const chh = Math.max(1, Math.round((y1 - y0) * sy));
+  const out = document.createElement('canvas');
+  out.width = cw; out.height = chh;
+  out.getContext('2d').drawImage(src, cx, cy, cw, chh, 0, 0, cw, chh);
+  // ycut01：这条虚线在整页中的位置（0~1）。上层据此判断「虚线以上是不是还有一张票」，
+  // 有的话就一页拆两票，而不是把上面那张整块丢掉。
+  return { canvas: out, box: { x: cx, y: cy, w: cw, h: chh }, ycut01: (ycut === null ? null : ycut / H) };
+}
+
+// 量三个数：
+//   rs   —— 横向墨段数（一行行文字起伏越多，rs 越大）
+//   cs   —— 纵向墨段数（竖列被表格线连成一片，cs 小）
+//   bias —— 顶部 10% 与底部 10% 的墨量差。正着的票标题在上、页尾留白在下，
+//           这个值明显为正；转反 180° 就变成负数。用来挑「顺时针转」还是「逆时针转」。
+// 正着的票 rs 多、cs 少；横躺的票正好反过来，靠这一条判断要不要转。
+function axisSegs(cv) {
+  const AW = 420, AH = Math.max(1, Math.round(AW * cv.height / cv.width));
+  if (AH < 20) return null;
+  const t = document.createElement('canvas');
+  t.width = AW; t.height = AH;
+  const tc = t.getContext('2d');
+  tc.drawImage(cv, 0, 0, AW, AH);
+  let d;
+  try { d = tc.getImageData(0, 0, AW, AH).data; } catch (e) { return null; }
+  const rowsInk = new Int32Array(AH), col = new Uint8Array(AW);
+  for (let y = 0; y < AH; y++) {
+    const base = y * AW * 4;
+    let n = 0;
+    for (let x = 0; x < AW; x++) {
+      const i = base + x * 4;
+      if ((d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000 < 246) { n++; col[x] = 1; }
+    }
+    rowsInk[y] = n;
+  }
+  const seg = arr => { let n = 0, p = 0; for (const v of arr) { if (v && !p) n++; p = v; } return n; };
+  const rowBits = new Uint8Array(AH);
+  for (let y = 0; y < AH; y++) rowBits[y] = rowsInk[y] ? 1 : 0;
+  const band = Math.max(1, Math.round(AH * 0.10));
+  let iTop = 0, iBot = 0;
+  for (let y = 0; y < band; y++) iTop += rowsInk[y];
+  for (let y = AH - band; y < AH; y++) iBot += rowsInk[y];
+  return { rs: seg(rowBits), cs: seg(col), bias: iTop - iBot };
+}
+
+// 判断票面是不是横躺的：正着的票，横向能看到一行一行的文字起伏（行段多），
+// 纵向被表格竖线连成一片（列段少）；横躺的票正好反过来。
+// 判据收得很紧——宁可不转，也不要转错把好票转歪：
+//   · 只判长宽比在 0.6~2.5 之间的票（A3 那么宽的长条一定是正着的）
+//   · 还必须「列段 ≥18 且 > 行段×4」，也就是纵向被切成了十几二十条、横向几乎连成一片。
+//     门槛卡得很高是有原因的：带边框的发票正着放，横向也被表格线连成一片（rs 只有 3），
+//     早期的「列段 ≥4」会把它误判成横躺，一转就把好票转歪 90°（实测真横躺的列段有 47，
+//     正着的表格只有 11，差得很开）。
+function isSideways(cv) {
+  const AR = cv.width / cv.height;
+  if (!(AR > 0.6 && AR < 2.5)) return false;
+  const s = axisSegs(cv);
+  if (!s) return false;
+  return s.rs <= 4 && s.cs >= 18 && s.cs > s.rs * 4;
+}
+
+// 转正之后再收一次边：横躺的表往往带着底部的“页码 1/1”和一大片空白，
+// 不收的话整张票占满一页，真正的内容只用掉三分之一。
+function trimInkGap(cv) {
+  const AW = 600, AH = Math.max(1, Math.round(AW * cv.height / cv.width));
+  const t = document.createElement('canvas');
+  t.width = AW; t.height = AH;
+  const tc = t.getContext('2d');
+  tc.drawImage(cv, 0, 0, AW, AH);
+  let d;
+  try { d = tc.getImageData(0, 0, AW, AH).data; } catch (e) { return cv; }
+  const thr = Math.max(2, Math.round(AW * 0.0015));
+  const rows = new Int32Array(AH), fx = new Int32Array(AH).fill(-1), lx = new Int32Array(AH).fill(-1);
+  for (let y = 0; y < AH; y++) {
+    const base = y * AW * 4;
+    let n = 0, f = -1, l = -1;
+    for (let x = 0; x < AW; x++) {
+      const i = base + x * 4;
+      if ((d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000 < 246) { n++; if (f < 0) f = x; l = x; }
+    }
+    rows[y] = n; fx[y] = f; lx[y] = l;
+  }
+  // 只裁四周的纯空白，不在「内部空白」处截断。
+  // 原来的写法是「从顶部往下扫，碰到 10% 页高的空白就当票面结束」——对内容挨着的内容
+  // 没问题，但行程单这种「标题+表格挤在上半、下半整片空白、最底下才有一行页码」的票，
+  // 扫到中间那片空白就停了，票面被切成只剩 20% 高的一条（P14 那张 42mm 窄条就是这么来的）。
+  let top = -1, last = -1;
+  for (let y = 0; y < AH; y++) if (rows[y] > thr) { top = y; break; }
+  if (top < 0) return cv;
+  for (let y = AH - 1; y >= top; y--) if (rows[y] > thr) { last = y; break; }
+  if (last <= top) return cv;
+  let x0 = AW, x1 = -1;
+  for (let y = top; y <= last; y++) if (fx[y] >= 0) { if (fx[y] < x0) x0 = fx[y]; if (lx[y] > x1) x1 = lx[y]; }
+  if (x1 < x0) return cv;
+  const m = Math.max(3, Math.round(AW * 0.012));
+  const sx = cv.width / AW, sy = cv.height / AH;
+  const cx = Math.max(0, Math.round((x0 - m) * sx));
+  const cy = Math.max(0, Math.round((top - m) * sy));
+  const cw = Math.min(cv.width - cx, Math.round((x1 - x0 + 1 + 2 * m) * sx));
+  const ch = Math.min(cv.height - cy, Math.round((last - top + 1 + 2 * m) * sy));
+  if (cw < 8 || ch < 8) return cv;
+  const out = document.createElement('canvas');
+  out.width = cw; out.height = ch;
+  out.getContext('2d').drawImage(cv, cx, cy, cw, ch, 0, 0, cw, ch);
+  return out;
+}
+
+// 顺时针（或逆时针）转 90°
+function rotateCanvas(cv, ccw) {
+  const out = document.createElement('canvas');
+  out.width = cv.height; out.height = cv.width;
+  const ctx = out.getContext('2d');
+  ctx.translate(out.width / 2, out.height / 2);
+  ctx.rotate(ccw ? -Math.PI / 2 : Math.PI / 2);
+  ctx.drawImage(cv, -cv.width / 2, -cv.height / 2);
+  return out;
+}
+
+// 一页里上下各有一张票（扫描件最常见的形态：两张发票叠印在一张 A4 上，
+// 或者「发票 + 行程单」同页、中间一条虚线）。以前只按虚线裁掉上半部，
+// 结果是上半张发票被整块丢掉、下半张被当成整页大的票，单独占一页。
+// 找「一页里上下叠放两张票」的分割位置，返回归一化 0~1；找不到返回 null。
+// 两条路，先走可靠的那条：
+//   ① 票样上本来就印着的剪裁虚线：这类扫描件常在一页里上下叠两张票，中间印一条
+//      横贯整页的虚线当剪裁线。它比票框还宽（几乎顶到纸张左右边缘），且上下各有
+//      半毫米级的空白；票内的装饰线/表格线既不够宽、上下也没有空白，分得很干净。
+//   ② 没有印线时，退回「中部空白带 + 带内横贯线」的老判据（宁可少拆，也不能把一张票劈两半）。
+function detectSplitY(src) {
+  const AW = 700;
+  const AH = Math.max(1, Math.round(AW * src.height / src.width));
+  const t = document.createElement('canvas');
+  t.width = AW; t.height = AH;
+  const tc = t.getContext('2d');
+  tc.drawImage(src, 0, 0, AW, AH);
+  let d;
+  try { d = tc.getImageData(0, 0, AW, AH).data; } catch (e) { return null; }
+
+  const dark = new Int32Array(AH), runs = new Int32Array(AH), span = new Int32Array(AH);
+  for (let y = 0; y < AH; y++) {
+    let n = 0, r = 0, f = -1, l = -1, prev = false;
+    const base = y * AW * 4;
+    for (let x = 0; x < AW; x++) {
+      const i = base + x * 4;
+      const dk = (d[i] * 299 + d[i + 1] * 587 + d[i + 2] * 114) / 1000 < 246;
+      if (dk) { n++; if (f < 0) f = x; l = x; if (!prev) r++; }
+      prev = dk;
+    }
+    dark[y] = n; runs[y] = r; span[y] = l - f;
+  }
+
+  // ── ① 先找「票样上印着的那条剪裁虚线」 ──
+  // 判据：横贯 96% 页宽（票框一般只有 92%）、断成很多小段（runs≥10，所以不是文字也不是色块）、
+  //       墨量占跨度 25%~90%（虚线有间隙），且线的上下各有 ≥0.5% 页高的干净空白。
+  // 实测：真分界的上下空白都在 0.9% 以上，票内的装饰线/表格线一律是 0.0，边界很宽。
+  const gapMin = Math.max(3, Math.round(AH * 0.005));
+  const lineRows = [];
+  for (let y = 0; y < AH; y++) {
+    if (span[y] < AW * 0.96 || runs[y] < 10) continue;
+    if (dark[y] < span[y] * 0.25 || dark[y] > span[y] * 0.90) continue;
+    lineRows.push(y);
+  }
+  const lineRuns = [];                                  // 虚线常占 2~3 行，先并成一条
+  for (const y of lineRows) {
+    const pv = lineRuns[lineRuns.length - 1];
+    if (pv && y - pv[1] <= 2) pv[1] = y; else lineRuns.push([y, y]);
+  }
+  let bestLine = null, bestScore = -1;
+  for (const [a, b] of lineRuns) {
+    const mid = (a + b) / 2;
+    const ty = mid / AH;
+    if (ty < 0.15 || ty > 0.85) continue;
+    let up = 0, down = 0;
+    for (let y = a - 1; y >= 0 && dark[y] <= 3; y--) up++;
+    for (let y = b + 1; y < AH && dark[y] <= 3; y++) down++;
+    if (up < gapMin || down < gapMin) continue;
+    // 上下空白越宽越像分界；宽度相同时优先取靠中间的
+    const score = up + down - Math.abs(ty - 0.5) * AH * 0.4;
+    if (score > bestScore) { bestScore = score; bestLine = ty; }
+  }
+  if (bestLine !== null) {
+    const yc = Math.round(bestLine * AH);
+    let up = 0, down = 0;
+    for (let y = 0; y < yc; y++) if (dark[y] > 3) up++;
+    for (let y = yc; y < AH; y++) if (dark[y] > 3) down++;
+    // 上下都得有实打实的内容，否则这条线只是页尾/页眉的装饰
+    if (up >= AH * 0.12 && down >= AH * 0.12) return bestLine;
+  }
+
+  // ── ② 没有印线：找中部空白带 ──
+  // 判据（要同时满足，宁可少拆也不能把一张票劈成两半）：
+  //   · 只在中部 15%~85% 之间找（页眉页脚的空白不算）
+  //   · 空白带要够宽（≥3% 页高 ≈9mm），且上下两侧各自都有 ≥18% 页高的内容
+  //   · 空白带里必须有一条「横贯页面的细虚线/细线」——两张票之间几乎都会画裁切线，
+  //     而一张票内部的表格留白没有这种线。这条是关键判据：
+  //     「滴滴行程单」页眉促销区与表格之间也有大块留白，没有这条线就不会被误拆。
+  const y0 = Math.round(AH * 0.15), y1 = Math.round(AH * 0.85);
+  const blankMax = 1;                                     // 整行几乎无墨才算空白
+  const bands = [];
+  let s = -1;
+  for (let y = y0; y < y1; y++) {
+    if (dark[y] <= blankMax) { if (s < 0) s = y; }
+    else if (s >= 0) { bands.push([s, y]); s = -1; }
+  }
+  if (s >= 0) bands.push([s, y1]);
+  if (!bands.length) return null;
+
+  // 合并被虚线隔开的两三段空白（间隔 ≤2.5% 页高）
+  const mergeGap = Math.round(AH * 0.025);
+  const merged = [];
+  for (const b of bands) {
+    const prev = merged[merged.length - 1];
+    if (prev && b[0] - prev[1] <= mergeGap) prev[1] = b[1];
+    else merged.push([b[0], b[1]]);
+  }
+
+  const minLen = Math.max(4, Math.round(AH * 0.03));
+  let best = null, bestScore2 = -1;
+  for (const [a, b] of merged) {
+    if (b - a < minLen) continue;
+    const mid = (a + b) / 2;
+    if (mid < AH * 0.18 || mid > AH * 0.82) continue;
+
+    // 关键：带子里得有一条横贯页面的细线（虚线/细实线）
+    // 或者「上下各有一条连续实线」——两张带边框的票上下叠放时，分界处就是上面的底框 + 下面的顶框
+    let hasRule = false;
+    for (let y = Math.max(0, a - 4); y <= Math.min(AH - 1, b + 4); y++) {
+      if (span[y] >= AW * 0.80 && runs[y] >= 10 && dark[y] <= AW * 0.30) { hasRule = true; break; }
+    }
+    if (!hasRule) {
+      let upRule = false, downRule = false;
+      for (let y = Math.max(0, a - Math.round(AH * 0.03)); y < a; y++) {
+        if (span[y] >= AW * 0.88 && runs[y] <= 8 && dark[y] >= AW * 0.25) { upRule = true; break; }
+      }
+      for (let y = b + 1; y <= Math.min(AH - 1, b + Math.round(AH * 0.03)); y++) {
+        if (span[y] >= AW * 0.88 && runs[y] <= 8 && dark[y] >= AW * 0.25) { downRule = true; break; }
+      }
+      if (upRule && downRule) hasRule = true;
+    }
+    if (!hasRule) continue;
+
+    let up = 0, down = 0;
+    for (let y = 0; y < a; y++) if (dark[y] > 2) up++;
+    for (let y = b; y < AH; y++) if (dark[y] > 2) down++;
+    if (up < AH * 0.18 || down < AH * 0.18) continue;
+
+    const score = (b - a) - Math.abs(mid - AH / 2) * 0.6;   // 又宽又靠中间
+    if (score > bestScore2) { bestScore2 = score; best = mid; }
+  }
+  return best === null ? null : best / AH;
+}
+
+// 按分割线把整页裁成上下两段；不该拆时返回 null（调用方退回 autoCropCanvas）。
+// box 是各段在「源图（整页）」里的坐标，供矢量嵌入换算 CropBox。
+function autoCropParts(src) {
+  let ys = detectSplitY(src);
+  if (ys === null) {
+    // 退化路径：这张票被虚线切过（autoCropCanvas 只保留下半），而上半其实还有真内容
+    const ac = autoCropCanvas(src);
+    if (ac.ycut01 === null || ac.ycut01 === undefined) return null;
+    if (ac.ycut01 < 0.16 || ac.ycut01 > 0.86) return null;
+    ys = ac.ycut01;
+  }
+  const cut = Math.max(16, Math.min(src.height - 16, Math.round(ys * src.height)));
+  const out = [];
+  for (const [a, b] of [[0, cut], [cut, src.height]]) {
+    const h = b - a;
+    if (h < 60) continue;
+    const sub = document.createElement('canvas');
+    sub.width = src.width; sub.height = h;
+    sub.getContext('2d').drawImage(src, 0, a, src.width, h, 0, 0, src.width, h);
+    const r = autoCropCanvas(sub);                       // 每段再各自去白边
+    const box = r.box || { x: 0, y: 0, w: sub.width, h: h };
+    out.push({ canvas: r.canvas, box: { x: box.x, y: a + box.y, w: box.w, h: box.h } });
+  }
+  // 两段都得「像一张票」：高度至少占整页 22%（≈65mm）。否则说明切在了某张票的内部
+  // （比如滴滴行程单上方那条促销横幅），宁可整张保留也不劈开。
+  if (out.length !== 2) return null;
+  if (!out.every(p => p.box.h >= src.height * 0.22 && p.box.w >= src.width * 0.35)) return null;
+  return out;
+}
+
+// 裁剪，返回最终票面 canvas + 几何信息（供矢量嵌入复用）。
+// 票据一律保持「文字自上而下」：PDF 里本来就横躺的（部分第三方行程单）自动摆正，
+// 用户点缩略图还能再手动转；绝不会把正着的票转歪。
+// 返回 { canvas, cropFrac, rotExtra }：
+//   canvas   —— 裁剪+摆正后的票面（缩略图/排版尺寸用它）
+//   cropFrac —— 裁切矩形在「源 canvas」里的比例 {fx,fy,fw,fh}（0~1，旋转前）
+//   rotExtra —— 相对源页面额外的旋转角（横躺摆正 90° + 手动旋转），0/90/180/270
+function processCanvas(src, crop, rot) {
+  return processCanvasParts(src, crop, rot)[0];
+}
+
+// 同一页可能藏着两张票（扫描件上下各一张），所以返回的是「一段或多段」。
+// 每段自带 cropFrac（相对整页），下游排版 / 矢量嵌入照旧。
+function processCanvasParts(src, crop, rot) {
+  const SW = src.width, SH = src.height;
+  let regions;
+
+  if (crop === 'auto') {
+    const split = autoCropParts(src);          // 中部有空白带 → 上下拆成两张
+    if (split) {
+      regions = split.map(p => ({
+        canvas: p.canvas,
+        frac: { fx: p.box.x / SW, fy: p.box.y / SH, fw: p.box.w / SW, fh: p.box.h / SH }
+      }));
+    } else {
+      const ac = autoCropCanvas(src);
+      const box = ac.box;
+      regions = [{
+        canvas: ac.canvas,
+        frac: box
+          ? { fx: box.x / SW, fy: box.y / SH, fw: box.w / SW, fh: box.h / SH }
+          : { fx: 0, fy: 0, fw: 1, fh: 1 }
+      }];
+    }
+  } else {
+    // 手动指定裁哪一半：不做自动拆分，按用户的意图来
+    let cx = 0, cy = 0, cw = SW, ch = SH;
+    if (crop === 'top')          { ch = SH / 2; }
+    else if (crop === 'bottom')  { cy = SH / 2; ch = SH / 2; }
+    else if (crop === 'left')    { cw = SW / 2; }
+    else if (crop === 'right')   { cx = SW / 2; cw = SW / 2; }
+    const c = document.createElement('canvas');
+    c.width = cw; c.height = ch;
+    c.getContext('2d').drawImage(src, cx, cy, cw, ch, 0, 0, cw, ch);
+    regions = [{ canvas: c, frac: { fx: cx / SW, fy: cy / SH, fw: cw / SW, fh: ch / SH } }];
+  }
+
+  return regions.map(r => {
+    let cc = r.canvas;
+    let rotExtra = 0;
+    if (isSideways(cc)) {
+      // 横躺的票要摆正，但躺着也分顺时针躺、逆时针躺两种。转错方向等于白转
+      // （文字还是不横），所以两个方向各转一次，谁看着更像正着的字就用谁。
+      const cw = rotateCanvas(cc, false), ccw = rotateCanvas(cc, true);
+      const sa = axisSegs(cw), sb = axisSegs(ccw);
+      // 「标题在上、页尾留白在下」的那个方向才算摆正了
+      if (sa && sb && sb.bias > sa.bias) { cc = trimInkGap(ccw); rotExtra = 270; }
+      else { cc = trimInkGap(cw); rotExtra = 90; }
+    }
+    const turns = Math.round((Number(rot) || 0) / 90) % 4;      // 手动旋转（每次 90°）
+    for (let i = 0; i < (turns + 4) % 4; i++) cc = rotateCanvas(cc, false);
+    rotExtra = (rotExtra + ((turns + 4) % 4) * 90) % 360;
+    return { canvas: cc, cropFrac: r.frac, rotExtra };
+  });
+}
+
+// 一页的可用尺寸（像素）。composePage 与「全文统一定标」共用同一份算法，避免两处走偏。
+// ══ 裁切线标注（项目信息）═══════════════════════════════════════════
+// 一行字印在中缝裁切线上，横向、常规字重、颜色与虚线一致（#9aa4ae），
+// 白底把虚线在字下面断开，字两侧的线照常延伸——看上去像虚线中间的一段标签。
+// 汉字不能靠 PDF 标准字体（它不含汉字），而为几行字嵌 10MB 中文字体不值得，
+// 所以用浏览器字体把文字画成 600DPI 透明 PNG 再贴——位图小字打印足够清晰，
+// 且同文本同字号在本次生成里只画一次。
+const LABEL_CUT_PT = 5;          // 裁切线上字号（比票面小一档，不抢内容）
+const LABEL_CUT_MIN_PT = 4;      // 字太长时的下限，再长就截断加省略号
+const LABEL_DPI = 600;           // 文字贴片分辨率：5pt 字约 42px 高，打印清晰
+const LABEL_COLOR = '#9aa4ae';   // 与裁切线同色
+
+let _activeLabel = '';           // 本次生成的标注快照：生成中途改输入框不影响已开始的任务
+
+// 标注文字 = 项目信息（与 PDF 文件名同一份内容）
+function sideLabelRaw() {
+  const el = document.getElementById('outName');
+  return el ? String(safeName(el.value) || '').replace(/\s+/g, ' ').trim() : '';
+}
+function labelNow() { return _activeLabel; }
+
+const _labelCache = new Map();
+// 把一行字画成透明底贴片；返回 { canvas, wPt, hPt, key }
+function makeLabel(text, pt) {
+  const key = text + '|' + pt;
+  const hit = _labelCache.get(key);
+  if (hit) return hit;
+
+  const pxPerPt = LABEL_DPI / 72;
+  const fontPx = Math.max(8, pt * pxPerPt);
+  const font = `400 ${fontPx}px "Microsoft YaHei","PingFang SC","Noto Sans SC",system-ui,sans-serif`;
+  const probe = document.createElement('canvas').getContext('2d');
+  probe.font = font;
+  const tw = Math.ceil(probe.measureText(text).width);
+  const padX = Math.ceil(fontPx * 0.18);
+
+  const c = document.createElement('canvas');
+  c.width = Math.max(4, tw + padX * 2);
+  c.height = Math.max(8, Math.ceil(fontPx * 1.34));
+  const ctx = c.getContext('2d');
+  ctx.font = font;
+  ctx.fillStyle = LABEL_COLOR;
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, padX, c.height / 2);
+
+  const out = { canvas: c, wPt: c.width / pxPerPt, hPt: c.height / pxPerPt, key };
+  _labelCache.set(key, out);
+  return out;
+}
+
+// 按可用长度挑字号：从大到小试，都放不下就按最小字号截断加省略号
+function labelFit(text, maxWpt, sizes) {
+  for (const pt of sizes) {
+    const lab = makeLabel(text, pt);
+    if (lab.wPt <= maxWpt) return lab;
+  }
+  const minPt = sizes[sizes.length - 1];
+  let s = text;
+  while (s.length > 1 && makeLabel(s + '…', minPt).wPt > maxWpt) s = s.slice(0, -1);
+  return makeLabel(s + '…', minPt);
+}
+
+function layoutMetrics(glueMM) {
+  const K = 200 / 72;
+  const W = Math.round(595.28 * K), H = Math.round(841.89 * K);
+  // 页边距 6mm：原来写的是 8*K（K 是点→像素），实际只有 8pt≈2.8mm，票面几乎贴着纸边，
+  // 普通打印机打不到那么靠边，边上会被裁掉一点，裁切线也离内容太近没法下剪刀
+  const m = Math.round(6 * 200 / 25.4);
+  // 右侧兜底 8mm：票面宽度是“内容宽度”，个别票裁得偏宽时会顶到纸边 6.7mm 处，
+  // 激光机 5mm 不可打印区之外只余 1mm，宁可整体缩 1mm 也不赌机器
+  const mR = Math.max(m, Math.round(8 * 200 / 25.4));
+  // 左侧留胶边：按真实毫米换算（K 是点→像素，mm 要用 200/25.4），打印出来才是标称宽度
+  const glue = Math.max(0, Math.round((Number(glueMM) || 0) * 200 / 25.4));
+  const left = m + glue;
+  return { W, H, m, mR, glue, left, gap: m, availW: W - left - mR, availH: H - 2 * m };
+}
+
+// 全文统一放大倍率：所有票用同一个 s 打印，所以火车票、电子发票、地铁票的实际
+// 打印大小是同一个尺度（不会出现这张 196mm 那张 160mm）。
+// 定标取「票面宽度的中位数」而不是最大值——个别 A3 宽的行程单、横版扫描件一旦参与
+// 定标，会把整份文件压到 55%，正常票据全变小。
+function unifiedScale(items, glueMM) {
+  if (!items.length) return 1;
+  const g = layoutMetrics(glueMM);
+  const ws = items.map(it => it.width).sort((a, b) => a - b);
+  const wRef = ws[Math.floor(ws.length / 2)] || 1;
+  const s = Math.min(1, g.availW / wRef);
+  return (isFinite(s) && s > 0) ? s : 0.1;
+}
+
+// 单张票实际用的倍率：统一倍率，但比纸还宽 / 比一页还高的票自己再缩一点，
+// 保证「这一张」一定放得下，不会因为一张怪票把别人也拖小。
+function itemScale(it, s, glueMM) {
+  const g = layoutMetrics(glueMM);
+  const k = Math.min(s, g.availW / it.width, g.availH / it.height);
+  return (isFinite(k) && k > 0) ? k : 0.05;
+}
+
+// ── 固定双框（唯一几何来源）─────────────────────────────────────────
+// 一页固定切成上下两个块，块的位置、大小对每一页、每一张票都完全一样：
+//   上块 y ∈ [m, m+slotH]，下块 y ∈ [m+slotH+GAP, H-m]，左右固定为 [left, W-mR]。
+// 票只能等比缩进块里，块本身绝不跟着票变——所以「最后一页只剩一张票」的那张，
+// 跟别的页上的票是同一个尺度、同一个位置，不会出现被撑成整页、上下大留白那种页。
+// 块只做几何约束，页面上不打印（用户要求看不见框），只印中间那条裁切线。
+// 中间留 8mm 空档：两张票的边不会贴在一起，剪刀走中线，剪完两边都不缺边。
+// 票再往块内缩进 1mm，裁切线附近永远留白，不会切到票面。
+const SLOT_GAP_MM = 8;
+const SLOT_PAD_MM = 1;
+
+function slotGeometry(glueMM) {
+  const g = layoutMetrics(glueMM);
+  const toPx = mm => Math.round(mm * 200 / 25.4);
+  const gap = toPx(SLOT_GAP_MM);
+  const pad = toPx(SLOT_PAD_MM);
+  const slotH = (g.availH - gap) / 2;
+  return {
+    ...g, gap, pad, slotH,
+    slotW: g.availW,
+    slots: [g.m, g.m + slotH + gap],       // 上框顶边 / 下框顶边
+    cutY: g.m + slotH + gap / 2,           // 空档中线（剪刀走这里）
+  };
+}
+
+// 唯一的排版解算：位图合成与矢量合成共用这一份结果，不会再有两处走偏。
+// 返回 { draws:[{it,dx,dy,dw,dh,scale,slot,slotH}], cutY, slotH, mode }
+// 坐标是画布像素（y 向下，左上原点），矢量侧再自行翻转成 PDF 磅。
+// 单张票永远落在上框：位置固定，不因为「这页只剩一张」就改变版式。
+function planLayout(page, s, glueMM, sizeMode) {
+  const g = slotGeometry(glueMM);
+  const slotH = g.slotH;
+  const fitW = g.slotW - 2 * g.pad;
+  const fitH = slotH - 2 * g.pad;
+  const draws = [];
+  let squeezed = 0;
+
+  page.forEach((it, i) => {
+    const slot = i > 0 ? 1 : 0;                               // 0 = 上框，1 = 下框
+    let k;
+    if (sizeMode === 'fill') {
+      k = Math.min(fitW / it.width, fitH / it.height);        // 铺满：各自撑满自己的框
+    } else {
+      const base = itemScale(it, s, glueMM);
+      k = Math.min(base, fitW / it.width, fitH / it.height);
+      if (k < base - 1e-6) squeezed++;                        // 被框高压过的那张
+    }
+    const dw = Math.max(1, it.width * k);
+    const dh = Math.max(1, it.height * k);
+    const dx = g.left + (g.slotW - dw) / 2;                   // 水平：框内居中
+    const dy = g.slots[slot] + (slotH - dh) / 2;              // 垂直：自己框内居中
+    draws.push({ it, dx, dy, dw, dh, scale: k, slot, slotH });
+  });
+
+  let mode;
+  if (sizeMode === 'fill') mode = '固定双框·铺满';
+  else mode = squeezed ? '固定双框·按框压缩' : '固定双框·原倍率';
+  return { draws, cutY: g.cutY, slotH, mode };
+}
+
+// 把一页上的票面合成到一张 A4 canvas（自上而下，绝不旋转）
+// s = 全文统一倍率（铺满模式下为 0，按每张票自己撑满）
+function composePage(page, cutLine, glueMM, sizeMode, s) {
+  const g = slotGeometry(glueMM);
+  const W = g.W, H = g.H;
+  const canvas = document.createElement('canvas');
+  canvas.width = W; canvas.height = H;
+  const ctx = canvas.getContext('2d');
+  ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, W, H);
+
+  // 位置全部由 planLayout 决定：每张票缩进自己的框、框内居中，越框不可能发生
+  const plan = planLayout(page, s, glueMM, sizeMode);
+
+  // 注意：page 里的元素是「票据条目」（{canvas,width,height,...}），不是 canvas 本身。
+  // 阶段一铺平后必须画 d.it.canvas，直接传 d.it 会让 drawImage 抛
+  // "The provided value is not of type HTMLCanvasElement"，整批回退页全废。
+  plan.draws.forEach(d => ctx.drawImage(d.it.canvas, d.dx, d.dy, d.dw, d.dh));
+
+  // 供日志复盘：这一页每张票最终画在哪、用了哪种定位方式
+  canvas.__layout = plan.draws.map(d => ({
+    dx: d.dx, dy: d.dy, dw: d.dw, dh: d.dh,
+    slot: d.slot, slotH: d.slotH, scale: d.scale
+  }));
+  canvas.__mode = plan.mode;
+
+  // 框只做几何约束，不打印出来；页面上只留一条中缝裁切虚线（每页都在同一高度）
+  if (cutLine) drawCutLine(ctx, g);
+  drawCutLabelBitmap(ctx, g, cutLine);             // 标注最后画，一定在票面之上
+  return canvas;
+}
+
+// 中缝裁切虚线：永远画在两框空档的正中，位置对每一页都一样，单票页也照画。
+function drawCutLine(ctx, g) {
+  const lw = Math.max(2, Math.round(g.W / 800));      // 约 0.7pt，打印可见但不抢眼
+  const dash = Math.round(g.W * 0.008), gap = Math.round(g.W * 0.006);
+  const y = g.cutY;
+  ctx.save();
+  ctx.strokeStyle = '#9aa4ae';
+  ctx.lineWidth = lw;
+  ctx.setLineDash([dash, gap]);
+  ctx.beginPath();
+  ctx.moveTo(g.left, y);
+  ctx.lineTo(g.left + g.slotW, y);
+  ctx.stroke();
+  ctx.setLineDash([]);
+  ctx.restore();
+}
+
+// 位图页：项目信息印在中缝裁切线上（横向，与虚线同色）
+function drawCutLabelBitmap(ctx, g, cutLine) {
+  const text = labelNow();
+  if (!text || !cutLine) return;
+  const K = 200 / 72;
+  const maxWpt = g.slotW / K - 6;
+  const lab = labelFit(text, maxWpt, [LABEL_CUT_PT, LABEL_CUT_MIN_PT]);
+  const wPx = lab.wPt * K, hPx = lab.hPt * K;
+  const cx = g.left + g.slotW / 2, cy = g.cutY;
+  ctx.save();
+  ctx.fillStyle = '#fff';                            // 白底把虚线在字下面断开，字才看得清
+  ctx.fillRect(cx - wPx / 2 - 3, cy - hPx / 2, wPx + 6, hPx);
+  ctx.drawImage(lab.canvas, cx - wPx / 2, cy - hPx / 2, wPx, hPx);
+  ctx.restore();
+}
+
+// 矢量页：与 drawCutLabelBitmap 同一套几何，落点换成 PDF 磅（y 向上）
+async function drawCutLabelVector(out, page, g, cutLine) {
+  const text = labelNow();
+  if (!text || !cutLine) return;
+  const K = 200 / 72;
+  const L = window.PDFLib;
+
+  if (!out.__labelImgs) out.__labelImgs = new Map();
+  const imgOf = async (lab) => {
+    if (!out.__labelImgs.has(lab.key)) {
+      const bytes = await canvasToPngBytes(lab.canvas);
+      out.__labelImgs.set(lab.key, await out.embedPng(bytes));
+    }
+    return out.__labelImgs.get(lab.key);
+  };
+
+  const maxWpt = g.slotW / K - 6;
+  const lab = labelFit(text, maxWpt, [LABEL_CUT_PT, LABEL_CUT_MIN_PT]);
+  const img = await imgOf(lab);
+  const cx = (g.left + g.slotW / 2) / K;
+  const cy = (g.H - g.cutY) / K;
+  page.drawRectangle({                              // 白底压掉虚线，字才看得清
+    x: cx - lab.wPt / 2 - 1.5, y: cy - lab.hPt / 2,
+    width: lab.wPt + 3, height: lab.hPt,
+    color: L.rgb(1, 1, 1),
+  });
+  page.drawImage(img, {
+    x: cx - lab.wPt / 2, y: cy - lab.hPt / 2,
+    width: lab.wPt, height: lab.hPt,
+  });
+}
+
+// Canvas 导 PNG：任何一步失败都必须让 Promise 拒绝，否则生成流程会永久卡住
+function canvasToPngBytes(canvas) {
+  return new Promise((resolve, reject) => {
+    let done = false;
+    const fail = (e) => { if (!done) { done = true; reject(e instanceof Error ? e : new Error('PNG 导出失败')); } };
+    try {
+      canvas.toBlob(async (blob) => {
+        if (!blob) { fail(new Error('PNG_EXPORT_EMPTY')); return; }
+        try {
+          const buf = await blob.arrayBuffer();
+          if (!buf || !buf.byteLength) { fail(new Error('PNG_EXPORT_EMPTY')); return; }
+          if (!done) { done = true; resolve(new Uint8Array(buf)); }
+        } catch (e) { fail(new Error('PNG_EXPORT_READ_FAIL')); }
+      }, 'image/png');
+    } catch (e) { fail(e); }
+  });
+}
+
+// ── 矢量嵌入（学自参考项目 fpzs-main）────────────────────────────────
+// 核心收益：输出 PDF 保留矢量文字——文字可选中复制、放大打印不糊、体积比位图小几十倍。
+// 做法：用 pdf-lib 的 embedPages([page],[bbox]) 直接嵌入源 PDF 页（不转图片），
+//       裁白边靠 bbox（CropBox 矩形），旋转靠 setRotation（90° 整数角）。
+// 边界：只有「旋转角为 0 的 PDF 票」走矢量路径；图片票、带 /Rotate 的 PDF、
+//       以及嵌入失败的票一律回退到 canvas→PNG 位图，保证任何情况下都有正确输出。
+
+// 修复某些数电发票（全电发票）的内容流：其 /Length 写成间接引用（如 6 0 R），
+// pdf-lib 1.17.1 顺序解析时拿不到长度而丢弃该流对象，导致 embedPages 在 save()
+// 阶段抛 "Can't embed page with missing Contents"。这里在 load 后从原始字节重建
+// 缺失的内容流对象注入 context，使其可被原生解析（保留矢量文字、不改布局）。
+function repairMissingContentStreams(pdfDoc, arrayBuf) {
+  try {
+    const raw = new Uint8Array(arrayBuf);
+    const rawStr = (() => { let s = ''; for (let i = 0; i < raw.length; i++) s += String.fromCharCode(raw[i]); return s; })();
+    const ctx = pdfDoc.context;
+    let repaired = 0;
+    const pages = pdfDoc.getPages();
+    for (let pgi = 0; pgi < pages.length; pgi++) {
+      const node = pages[pgi].node;
+      let normOk = false;
+      try { const ne = node.normalizedEntries(); normOk = !!(ne && ne.Contents); } catch (e) {}
+      if (normOk) continue;                     // 能原生解析的跳过
+      const cref = node.get(window.PDFLib.PDFName.of('Contents'));
+      if (!cref || !(cref instanceof window.PDFLib.PDFRef) || ctx.lookup(cref)) continue;
+      const mk = new RegExp('(^|[^0-9])' + cref.objectNumber + ' ' + cref.generationNumber + ' obj');
+      const m = mk.exec(rawStr); if (!m) continue;
+      const objStart = m.index + (m[1] ? 1 : 0);
+      const dictStart = rawStr.indexOf('<<', objStart);
+      const streamKw = rawStr.indexOf('stream', dictStart);
+      if (dictStart < 0 || streamKw < 0) continue;
+      const dictStr = rawStr.slice(dictStart, streamKw);
+      let length, li = /\/Length\s+(\d+)\s+(\d+)\s+R/.exec(dictStr), ld = /\/Length\s+(\d+)/.exec(dictStr);
+      if (li) { const lo = ctx.lookup(window.PDFLib.PDFRef.of(+li[1], +li[2])); length = lo && lo.value ? lo.value() : (lo && lo.numberValue); }
+      else if (ld) length = +ld[1];
+      if (!length) continue;
+      let ds = streamKw + 6; if (raw[ds] === 0x0d) ds++; if (raw[ds] === 0x0a) ds++;
+      const bytes = raw.slice(ds, ds + length);
+      const dict = window.PDFLib.PDFDict.withContext(ctx);
+      const fm = /\/Filter\s*\/(\w+)/.exec(dictStr);
+      if (fm) dict.set(window.PDFLib.PDFName.of('Filter'), window.PDFLib.PDFName.of(fm[1]));
+      dict.set(window.PDFLib.PDFName.of('Length'), window.PDFLib.PDFNumber.of(length));
+      ctx.assign(cref, window.PDFLib.PDFRawStream.of(dict, bytes));
+      repaired++;
+    }
+    return repaired;
+  } catch (e) { return 0; }
+}
+
+// 源 PDF 只解析一次（按文件指纹缓存），多页 PDF 的每一页共用同一份解析结果
+const _srcPdfCache = new Map();
+async function loadSourcePdf(item) {
+  const key = item.f.fp;
+  if (_srcPdfCache.has(key)) return _srcPdfCache.get(key);
+  const buf = item.f.data.slice ? item.f.data.slice(0) : item.f.data;
+  const src = await window.PDFLib.PDFDocument.load(buf, { ignoreEncryption: true });
+  repairMissingContentStreams(src, buf);
+  _srcPdfCache.set(key, src);
+  return src;
+}
+
+// 归一化 PDF 坐标框：部分铁路电子客票（火车票）的 CropBox/MediaBox 坐标颠倒
+// （top < bottom，即 height 为负），pdf-lib 读出来是负宽/负高，直接拿去 embedPages
+// 会裁错甚至倒置。这里统一折成正矩形（left≤right、bottom≤top）。
+function normBox(b) {
+  let x = b.x, y = b.y, w = b.width, h = b.height;
+  if (w < 0) { x = x + w; w = -w; }
+  if (h < 0) { y = y + h; h = -h; }
+  return { x, y, w, h };
+}
+
+// 为一张票准备「可画到 A4 页上的嵌入对象」。
+// 返回 { kind:'page', ref } 或 { kind:'image', ref }，失败返回 null（调用方回退到位图路径）。
+// 矢量可行条件：是 PDF、页面 /Rotate 为 0、没有额外旋转（rotExtra=0，即既没横躺也没手动转）。
+async function prepareEmbedded(item) {
+  // 图片票没有矢量页，直接返回 null 走位图路径
+  if (!item.isPdf) { item._embedWhy = '图片票'; return null; }
+  // 带额外旋转（横躺摆正/手动旋转）的票，矢量路径的坐标映射复杂且易错，退回位图
+  if (item.rotExtra !== 0) { item._embedWhy = `已旋转 ${item.rotExtra}°`; return null; }
+  try {
+    const src = await loadSourcePdf(item);
+    const srcPage = src.getPages()[item.f.page] || src.getPage(item.f.page);
+    if (!srcPage) { item._embedWhy = '取不到源页'; return null; }
+    // 页面自带 /Rotate 的票不走矢量（避免 viewport 旋转坐标系映射踩坑），退回位图
+    const rot = (srcPage.getRotation().angle || 0) % 360;
+    if (rot !== 0) { item._embedWhy = `PDF 页面自带 /Rotate ${rot}°`; return null; }
+
+    const media = normBox(srcPage.getMediaBox());
+    const crop = normBox(srcPage.getCropBox());
+    // 参考项目思路：CropBox 明显小于 MediaBox（差 >5%）时按 CropBox 裁，去白边
+    const useCrop = (crop.w < media.w * 0.95 || crop.h < media.h * 0.95);
+    const base = useCrop ? crop : media;
+
+    // 把像素分析出的裁切比例（cropFrac，相对「渲染出的整页」）映射到源页坐标系。
+    // 注意 pdf.js 渲染的 viewport 高 = 页面显示高（已按 /Rotate 展开）；这里 rot=0，
+    // 所以 viewport 与用户空间同宽高，cropFrac 可直接等比映射到 base 矩形。
+    const fr = item.cropFrac || { fx: 0, fy: 0, fw: 1, fh: 1 };
+    // PDF 用户空间 y 轴向上，canvas y 轴向下：fy/fh 需要翻折
+    const bx = base.x + fr.fx * base.w;
+    const bw = fr.fw * base.w;
+    const btop = base.y + base.h - fr.fy * base.h;          // 上边
+    const bh = fr.fh * base.h;
+    const bbox = { left: bx, bottom: btop - bh, right: bx + bw, top: btop };
+
+    // 裁切比例接近整页（≥99.5%）时不用 bbox，直接嵌入整页，减少一次坐标换算误差
+    const fullPage = (fr.fw >= 0.995 && fr.fh >= 0.995);
+    const embedded = fullPage
+      ? (await item._out.embedPages([srcPage]))[0]
+      : (await item._out.embedPages([srcPage], [bbox]))[0];
+    return { kind: 'page', ref: embedded, w: embedded.width, h: embedded.height };
+  } catch (e) {
+    item._embedWhy = '嵌入失败：' + ((e && e.message) || e);
+    return null;    // 嵌入失败：交给调用方回退位图
+  }
+}
+
+
+// 源 PDF 的「发票专用章」大多不是画在页面内容流里，而是放在注释（签名域 Widget / 图章 Stamp）
+// 的外观流里。pdf-lib 的 embedPages 只复制内容流，注释一概不带 —— 结果矢量页上的章全没了，
+// 电子发票没章等于废票。这里把注释单独抠出来：同一页渲染两遍（正常 / 关掉注释）做差分，
+// 差异像素就是章，抠成一张透明 PNG，排版时再按同一位置叠回票面。
+async function annotOverlay(file, srcCanvas, scale) {
+  if (!file.isPdf) return null;
+  let doc, page;
+  try {
+    doc = await pdfDocOf(file);
+    page = await doc.getPage((file.page || 0) + 1);
+  } catch (e) { return null; }
+
+  let anns = [];
+  try { anns = await page.getAnnotations(); } catch (e) { return null; }
+  // 只留真会显示出来的：隐藏(2)/不显示(32) 跳过，没有外观流的渲染时本来也不画
+  const vis = (anns || []).filter(a =>
+    !((a.flags || 0) & 2) && !((a.flags || 0) & 32) && a.hasAppearance !== false);
+  if (!vis.length) return null;
+
+  // 同尺寸再渲染一遍，但关掉注释层
+  const off = document.createElement('canvas');
+  off.width = srcCanvas.width; off.height = srcCanvas.height;
+  const octx = off.getContext('2d');
+  octx.fillStyle = '#fff';
+  octx.fillRect(0, 0, off.width, off.height);
+  try {
+    await page.render({
+      canvasContext: octx,
+      viewport: page.getViewport({ scale }),
+      annotationMode: 0,               // 0 = DISABLE（pdf.js 3.x）
+      renderInteractiveForms: false,   // 老版本 pdf.js 的同义开关
+    }).promise;
+  } catch (e) { return null; }
+
+  const W = off.width, H = off.height;
+  let A, B;
+  try {
+    A = srcCanvas.getContext('2d').getImageData(0, 0, W, H).data;
+    B = octx.getImageData(0, 0, W, H).data;
+  } catch (e) { return null; }       // 跨域污染等情况，直接放弃补章
+
+  const D = 12;                      // 通道差阈值，滤掉两次渲染的抗锯齿噪声
+  let x0 = W, x1 = -1, y0 = H, y1 = -1;
+  for (let y = 0; y < H; y++) {
+    const base = y * W * 4;
+    for (let x = 0; x < W; x++) {
+      const i = base + x * 4;
+      if (Math.abs(A[i] - B[i]) > D || Math.abs(A[i + 1] - B[i + 1]) > D || Math.abs(A[i + 2] - B[i + 2]) > D) {
+        if (x < x0) x0 = x;
+        if (x > x1) x1 = x;
+        if (y < y0) y0 = y;
+        if (y > y1) y1 = y;
+      }
+    }
+  }
+  if (x1 < x0 || y1 < y0) return null;   // 这页注释本来就不显示，不用补
+
+  const pad = 2;
+  const bx = Math.max(0, x0 - pad), by = Math.max(0, y0 - pad);
+  const bw = Math.min(W - bx, x1 - x0 + 1 + pad * 2);
+  const bh = Math.min(H - by, y1 - y0 + 1 + pad * 2);
+  if (bw < 4 || bh < 4) return null;
+
+  const pc = document.createElement('canvas');
+  pc.width = bw; pc.height = bh;
+  const pctx = pc.getContext('2d');
+  const img = pctx.createImageData(bw, bh);
+  for (let y = 0; y < bh; y++) {
+    for (let x = 0; x < bw; x++) {
+      const si = ((by + y) * W + (bx + x)) * 4;
+      const di = (y * bw + x) * 4;
+      const diff = Math.abs(A[si] - B[si]) > D
+                || Math.abs(A[si + 1] - B[si + 1]) > D
+                || Math.abs(A[si + 2] - B[si + 2]) > D;
+      img.data[di] = A[si];
+      img.data[di + 1] = A[si + 1];
+      img.data[di + 2] = A[si + 2];
+      img.data[di + 3] = diff ? 255 : 0;   // 和原样一致的像素透明，矢量内容能透出来
+    }
+  }
+  pctx.putImageData(img, 0, 0);
+
+  let png;
+  try { png = await canvasToPngBytes(pc); } catch (e) { return null; }
+  return { png, box: { x: bx / W, y: by / H, w: bw / W, h: bh / H } };
+}
+
+// 注释在「整页」里的相对位置 → 在「票面」里的相对位置（票面已裁过、可能还转过 90°）
+function annotRectInItem(it) {
+  const fr = it.cropFrac || { fx: 0, fy: 0, fw: 1, fh: 1 };
+  const b = it.annot.box;
+  const fw = Math.max(1e-6, fr.fw), fh = Math.max(1e-6, fr.fh);
+  const rx = (b.x - fr.fx) / fw, ry = (b.y - fr.fy) / fh;
+  const rw = b.w / fw, rh = b.h / fh;
+  const rot = (((it.rotExtra || 0) % 360) + 360) % 360;
+  if (rot === 90) return { x: 1 - ry - rh, y: rx, w: rh, h: rw };            // 顺时针 90°
+  if (rot === 180) return { x: 1 - rx - rw, y: 1 - ry - rh, w: rw, h: rh };
+  if (rot === 270) return { x: ry, y: 1 - rx - rw, w: rh, h: rw };           // 逆时针 90°
+  return { x: rx, y: ry, w: rw, h: rh };
+}
+
+// 自上而下装页：严格按列表顺序，每页两张（上框一张、下框一张）。
+// 分组只做一件事：决定哪几张同页。位置和缩放全部交给 planLayout，这里不碰尺寸。
+// 框固定之后页数恒为 ceil(张数/2)，跟票多大无关——比框高的行程单只是在框里缩一点，
+// 不会把同页另一张挤走，所以原来「太高就独占一页」的特例（会撑出上下大留白的页）不再需要。
+function buildPages(items, s, glueMM, sizeMode) {
+  const pages = [];
+  for (let i = 0; i < items.length; i += 2) pages.push(items.slice(i, i + 2));
+  return pages;
+}
+
+// 矢量排版：把一页上的票直接用 pdf-lib 画到 A4 页上（不再合成 canvas 再 embedPng）。
+// 定位取自 planLayout（与位图路径同一份解算），这里只负责把像素坐标 ÷K 换成 PDF 磅、
+// 并把 y 轴翻转。矢量票用 drawPage，图片票用 drawImage。
+// 返回 { ok, fallback }：fallback=true 表示这一页里存在无法矢量嵌入的票，
+// 需要调用方退回 canvas 位图整页合成（保证任何输入都有正确输出）。
+async function composePageVector(out, page, pair, cutLine, glueMM, sizeMode, s, K) {
+  const g = slotGeometry(glueMM);
+  const W = g.W, H = g.H;
+
+  // 先给每张票准备嵌入对象；任何一张失败就整页回退位图
+  const draws = [];
+  let needFallback = false;
+  for (const it of pair) {
+    let emb = it._embed;
+    if (!emb) {
+      emb = await prepareEmbedded(it);
+      it._embed = emb;
+    }
+    if (emb && emb.kind === 'page') {
+      it._emb = emb.ref;                  // putItem 里直接取，避免再传一遍
+      draws.push({ it, page: emb.ref });
+    } else {
+      needFallback = true;
+      break;
+    }
+  }
+  if (needFallback) return { ok: false };
+
+  const px2pt = v => v / K;
+
+  // 落一张票：先画矢量页，再把「发票专用章」那层透明 PNG 按同一位置叠上去。
+  // 章放在注释里，embedPages 带不过来，只能事后补（见 annotOverlay）。
+  const putItem = async (it, dx, dy, dw, dh) => {
+    page.drawPage(it._emb, { x: px2pt(dx), y: px2pt(H - dy - dh), width: px2pt(dw), height: px2pt(dh) });
+    if (!it.annot) return;
+    try {
+      if (!it.annot._img) it.annot._img = await out.embedPng(it.annot.png);
+      const r = annotRectInItem(it);
+      const ix0 = Math.max(0, r.x), iy0 = Math.max(0, r.y);
+      const ix1 = Math.min(1, r.x + r.w), iy1 = Math.min(1, r.y + r.h);
+      if (ix1 - ix0 < 0.01 || iy1 - iy0 < 0.01) return;        // 章基本落在票面外，跳过
+      page.drawImage(it.annot._img, {
+        x: px2pt(dx + ix0 * dw),
+        y: px2pt(H - dy - dh + (1 - iy1) * dh),
+        width: px2pt((ix1 - ix0) * dw),
+        height: px2pt((iy1 - iy0) * dh),
+      });
+    } catch (e) {
+      it._annotWhy = '补章失败：' + ((e && e.message) || e);     // 贴不上不影响票面主体
+    }
+  };
+
+  // 位置全部由 planLayout 决定，与位图路径共用同一份解算：
+  // 每张票等比缩进自己的框、框内居中，绝不会越框或互相压住。
+  const plan = planLayout(pair, s, glueMM, sizeMode);
+  const mode = plan.mode;
+  const layout = [];                  // 每张票最终落在哪，供日志复盘
+  for (const d of plan.draws) {
+    await putItem(d.it, d.dx, d.dy, d.dw, d.dh);
+    layout.push({ dx: d.dx, dy: d.dy, dw: d.dw, dh: d.dh, slot: d.slot, slotH: d.slotH, scale: d.scale });
+  }
+
+  // 中缝裁切虚线：框本身不打印，页面上只有这一条线，位置每页固定
+  if (cutLine) {
+    const L = window.PDFLib;
+    const y = H - g.cutY;
+    page.drawLine({
+      start: { x: px2pt(g.left), y: px2pt(y) },
+      end: { x: px2pt(g.left + g.slotW), y: px2pt(y) },
+      thickness: 0.6,
+      color: L.rgb(0.60, 0.64, 0.68),
+      dashArray: [3, 2],
+    });
+  }
+
+  // 标注最后画：项目信息压在裁切线之上，不会被虚线穿过
+  await drawCutLabelVector(out, page, g, cutLine);
+  return { ok: true, layout, mode };
+}
+
+// ══ 运行日志 ═══════════════════════════════════════════════════════════
+// 每生成一次，就在「工具所在目录 / logs / 时间戳.log」写一份排版日志，出问题可直接复盘：
+// 每张票来自哪个文件第几页、裁成多大、落在第几页的什么位置、为什么回退位图。
+// 浏览器安全限制下，脚本无法在不弹框的情况下静默写「工具所在目录」；
+// 因此日志不再弹任何目录选择框，直接自动下载到浏览器默认下载目录（通常就是放工具的地方）。
+// 若曾拿到持久化目录句柄且仍授权（http/https 场景），则优先静默写入 logs/ 子目录。
+// 日志只记录文件信息与排版参数，不含票据正文。
+const LOG_SUBDIR = 'logs';
+const LOG_IDB_KEY = 'logDirHandle';
+let _logDir = null;                 // 目录句柄（= 工具所在目录）
+let _logLines = [];
+let _logName = '';
+let _logT0 = 0;
+let _logWarn = 0;
+
+function _idbOpen() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('ticketA4', 1);
+    r.onupgradeneeded = () => { try { r.result.createObjectStore('kv'); } catch (e) {} };
+    r.onsuccess = () => res(r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+async function _idbGet(k) {
+  try {
+    const db = await _idbOpen();
+    return await new Promise((res, rej) => {
+      const q = db.transaction('kv', 'readonly').objectStore('kv').get(k);
+      q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error);
+    });
+  } catch (e) { return null; }
+}
+// 页面加载时先把上次授权的目录句柄读出来（不弹窗），点生成时就能直接用
+const _logDirReady = (async () => {
+  const h = await _idbGet(LOG_IDB_KEY);
+  if (!h) return null;
+  try {
+    const p = await h.queryPermission({ mode: 'readwrite' });
+    if (p === 'granted') return h;
+  } catch (e) {}
+  return null;
+})();
+
+function _stamp() {
+  const d = new Date(), p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+function _mm(px) { return (px / (200 / 25.4)).toFixed(1); }
+function _pad(n, w) { return String(n).padStart(w, ' '); }
+
+function logLine(s) { _logLines.push(s); }
+
+async function logStart(snap, N) {
+  _logLines = []; _logWarn = 0;
+  _logT0 = Date.now();
+  _logName = _stamp() + '.log';
+  logTip.hidden = true; logTip.textContent = '';   // 清掉上一次的日志提示
+  btnLog.hidden = true;                            // 清掉上一次的「下载日志」入口
+  window.__lastLog = '';                           // 清掉上一次的日志正文
+  logLine('票据 A4 合并打印 · 排版日志');
+  logLine('时间      ' + new Date().toLocaleString('zh-CN'));
+  logLine('页面      ' + location.href);
+  logLine('浏览器    ' + navigator.userAgent);
+  logLine(`设置      裁剪=${snap.crop}  左侧胶边=${snap.glue}mm  裁切线=${snap.cutLine ? '开' : '关'}`);
+  logLine(`项目信息  ${snap.sideLabel ? `「${snap.sideLabel}」（文件名 + 裁切线标注 ${LABEL_CUT_PT}pt）` : '未填（文件名用默认名，裁切线不印字）'}`);
+  logLine(`输入      ${snap.fileCount} 个文件 / ${N} 张票`);
+  logLine(`输出      ${snap.outFile}`);
+  logLine('');
+
+  // 目录授权：只静默读取上次缓存的句柄（queryPermission 不弹框），绝不弹目录选择框。
+  // 已授权 → 静默写入；未授权 → 退化为自动下载（见 logFlush）。
+  if (!_logDir) _logDir = await _logDirReady;
+  if (_logDir) {
+    try {
+      const p = await _logDir.queryPermission({ mode: 'readwrite' });
+      if (p !== 'granted') _logDir = null;
+    } catch (e) { _logDir = null; }
+  }
+}
+
+function logItem(idx, total, it, srcW, srcH) {
+  const fr = it.cropFrac || { fx: 0, fy: 0, fw: 1, fh: 1 };
+  const f = n => n.toFixed(3).replace(/^0/, '');
+  logLine(`[${_pad(idx, 3)}/${total}] ${itemLabel(it.f)}${it._sub ? `（同页${it._sub}半）` : ''}` +
+    `  源 ${srcW}x${srcH}px → 票面 ${it.width}x${it.height}px (${_mm(it.width)}x${_mm(it.height)}mm)` +
+    `  裁剪 fx${f(fr.fx)} fy${f(fr.fy)} fw${f(fr.fw)} fh${f(fr.fh)}` +
+    (it.rotExtra ? `  旋转${it.rotExtra}°` : ''));
+  if (fr.fw > 0.995 && fr.fh > 0.995) {
+    logLine('        ⚠ 未裁掉任何白边（整页保留），若票面偏小多半是这里没识别出主体');
+    _logWarn++;
+  }
+}
+
+function logPage(no, pair, res, mode) {
+  const kids = pair.map(it => itemLabel(it.f) + (it._sub ? `·${it._sub}半` : ''));
+  logLine(`P${_pad(no, 2)}  ${pair.length} 张  ${mode}${res && res.mode ? ' · ' + res.mode : ''}  [${kids.join(' + ')}]`);
+  const layout = res && res.layout;
+  if (!layout) return;
+  layout.forEach((L, i) => {
+    const over = L.dh > L.slotH + 0.5;
+    if (over) _logWarn++;
+    logLine(`      #${i + 1} x=${_mm(L.dx)} y=${_mm(L.dy)} w=${_mm(L.dw)} h=${_mm(L.dh)}mm` +
+      `  槽高 ${_mm(L.slotH)}mm  缩放 ${L.scale.toFixed(3)}` + (over ? '  ⚠ 高于半区' : ''));
+  });
+}
+
+function logEnd(ok, pages, vectorPages, err, sec, ticketN) {
+  logLine('');
+  const cnt = ticketN ? `${ticketN} 张票 → ` : '';
+  logLine('汇总      ' + (ok ? `${cnt}${pages} 页（矢量 ${vectorPages} / 位图 ${pages - vectorPages}），用时 ${sec}` : '失败：' + (err && err.message)));
+  logLine(`告警      ${_logWarn} 条`);
+  logLine('结束      ' + new Date().toLocaleString('zh-CN'));
+}
+
+async function logFlush() {
+  const text = _logLines.join('\r\n');
+  window.__lastLog = text;                 // 控制台里 __lastLog 可直接看全文
+  console.log('[排版日志]\n' + text);
+
+  // 不再自动写文件、不自动下载：只提示日志已生成，并提供「下载本次日志」按钮，点才保存。
+  logTip.textContent = `日志已生成，需要时点下方按钮下载；不下载不保存。`;
+  logTip.hidden = false;
+  btnLog.hidden = false;
+}
+
+// 点击才下载本次日志（不点就不落盘）
+btnLog.addEventListener('click', () => {
+  const text = window.__lastLog || _logLines.join('\r\n');
+  if (!text) { setStatus('当前没有可下载的日志，请先生成。', 'err'); return; }
+  const name = _logName || (_stamp() + '.log');
+  const url = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' }));
+  const a = document.createElement('a');
+  a.href = url; a.download = name;
+  a.style.display = 'none';
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) {} }, 2000);
+  logTip.textContent = `日志已下载：${name}`;
+});
+
+async function generate() {
+  // ── 统一生成锁：两个入口（生成/重新整理）共用，任何路径都不会并行 ──
+  if (state.generating) { setStatus('正在生成，请稍候…'); return; }
+  if (!window.PDFLib) { setStatus('PDF 组件加载失败，请检查网络后刷新页面再试。', 'err'); return; }
+  if (!state.files.length) { setStatus('先添加票据，再点生成。', 'err'); render(); return; }
+
+  const PDFDocument = PDFLib.PDFDocument;
+  setGenerating(true);
+  _srcPdfCache.clear();             // 清空上一轮的源 PDF 缓存，避免内存累积
+
+  // ── 固定本次任务的数据快照：后面全程只读快照，不再读可能被改动的全局状态 ──
+  const snap = {
+    items: state.files.map(it => ({ ...it })),
+    cutLine: document.getElementById('cutline').checked,
+    sizeMode: 'equal',                 // 票面大小固定为统一比例（选项已去掉）
+    glue: Number(document.getElementById('glueLeft').value) || 0,
+    sideLabel: sideLabelRaw(),         // 项目信息：同时是文件名与裁切线标注
+    outFile: outFileName(),
+    crop: DEFAULT_CROP,
+    fileCount: new Set(state.files.map(it => it.fp)).size
+  };
+  // 标注快照：本次生成全程用它，中途改输入框不影响已开始的这一批
+  _activeLabel = snap.sideLabel;
+  const N = snap.items.length;
+  const PHASE1 = 70;              // 渲染+裁剪阶段占 0~70%，排版出页占 70~100%
+  let curName = '';               // 出错时用来定位是哪个文件
+  await logStart(snap, N);        // 必须在点击后第一时间调，目录授权要借用这次点击
+  prog.start('准备中…');
+  setStatus('正在渲染与排版…');
+  await nextFrame();
+
+  try {
+    // ── 阶段一：逐个文件渲染 + 裁剪 ──
+    // 每张票产出 { f, proc }：proc = { canvas, cropFrac, rotExtra }。
+    // PDF 票若能走矢量嵌入，后续直接用 cropFrac + rotExtra 换算成 CropBox/rotation；
+    // 否则（图片、旋转的 PDF）退回 canvas→PNG 位图路径。
+    const items = [];
+    for (let i = 0; i < N; i++) {
+      const f = snap.items[i];
+      curName = itemLabel(f);
+      prog.set(i / N * PHASE1, `正在处理 ${i + 1}/${N}：${curName}`);
+      await nextFrame();                     // 先把进度画出来，再进重活
+      let src;
+      try {
+        src = await fileToCanvas(f);
+      } catch (e) {
+        if (f.pageCount > 1) throw new Error(`第 ${f.page + 1} 页渲染失败：` + (e.message || e));
+        throw e;
+      }
+      // 先看这页有没有「放在注释里的发票专用章」，有就先把章抠成透明图
+      let annot = null;
+      if (f.isPdf) {
+        try { annot = await annotOverlay(f, src, 200 / 72); } catch (e) { annot = null; }
+      }
+      const parts = processCanvasParts(src, f.crop, f.rot);
+      // 同页两张的扫描件会被拆成两段：每段都是独立的一张票
+      parts.forEach((proc, pi) => {
+        // 铺平：width/height 直接取票面 canvas 尺寸，下游 unifiedScale/buildPages/composePage 不变
+        const item = {
+          f,
+          isPdf: !!f.isPdf,
+          canvas: proc.canvas,
+          cropFrac: proc.cropFrac,
+          rotExtra: proc.rotExtra,
+          width: proc.canvas.width,
+          height: proc.canvas.height,
+          _embed: null,                 // 矢量嵌入时缓存 embedPages 的结果
+          annot,                        // 注释里的章（{png, box}），排版时叠回票面
+          _sub: parts.length > 1 ? (pi === 0 ? '上' : '下') : ''
+        };
+        items.push(item);
+        logItem(items.length, N, item, src.width, src.height);
+      });
+      prog.set((i + 1) / N * PHASE1, `已完成 ${i + 1}/${N}：${curName}`);
+      await nextFrame();
+    }
+
+    // ── 阶段二：排版 + 生成 PDF ──
+    // 全文统一放大倍率：所有票一个尺度，火车票和电子发票打出来是同一大小。
+    // 框固定后页数只由张数决定（ceil(n/2)），不需要再为了省纸整体缩小，倍率一次算定。
+    const sBase = snap.sizeMode === 'fill' ? 0 : unifiedScale(items, snap.glue);
+    const s = sBase;
+    // 自上而下装页：每页两张，上框一张、下框一张
+    const groups = buildPages(items, s, snap.glue, snap.sizeMode);
+    const out = await PDFDocument.create();
+    const A4 = [595.28, 841.89];
+    const K = 200 / 72;                 // 点→像素，与 fileToCanvas 全量渲染一致
+    let pages = 0;
+    let vectorPages = 0;                // 统计真正走了矢量嵌入的页数，用于状态栏提示
+    for (const pair of groups) {
+      prog.set(PHASE1 + (pages / groups.length) * (100 - PHASE1),
+               `正在排版第 ${pages + 1}/${groups.length} 页…`);
+      await nextFrame();
+      const page = out.addPage(A4);
+      // 出错时定位到这一页上的票：curName 在阶段一结束后会停在最后一个文件上，
+      // 阶段二的异常（回退位图/写页）若不覆盖，就会冤枉最后一张票。
+      curName = pair.length > 1
+        ? `${itemLabel(pair[0])} 等 ${pair.length} 张`
+        : itemLabel(pair[0]);
+
+      // 优先矢量嵌入（文字可选中、放大不糊、体积小）；任何一张票无法矢量就整页回退位图
+      pair.forEach(it => { it._out = out; });
+      const vres = await composePageVector(out, page, pair, snap.cutLine, snap.glue, snap.sizeMode, s, K);
+      if (vres.ok) {
+        vectorPages++;
+        logPage(pages + 1, pair, vres, '矢量');
+      } else {
+        // 位图回退：合成整页 canvas → embedPng（原有路径，保证任何输入都正确）
+        const pageCanvas = composePage(pair, snap.cutLine, snap.glue, snap.sizeMode, s);
+        let png;
+        try { png = await canvasToPngBytes(pageCanvas); }
+        catch (e) {
+          throw new Error(`第 ${pages + 1} 页导出图片失败（画布 ${pageCanvas.width}×${pageCanvas.height}），可能是浏览器内存不足`);
+        }
+        let img;
+        try { img = await out.embedPng(png); }
+        catch (e) { throw new Error(`第 ${pages + 1} 页写入 PDF 失败`); }
+        page.drawImage(img, { x: 0, y: 0, width: A4[0], height: A4[1] });
+        const why = pair.map((it, i) => it._embedWhy ? `#${i + 1} ${it._embedWhy}` : '').filter(Boolean).join('、');
+        logPage(pages + 1, pair,
+          { mode: pageCanvas.__mode, layout: pageCanvas.__layout },
+          '位图' + (why ? `（${why}）` : ''));
+      }
+      pages++;
+    }
+    if (!pages) throw new Error('没有可排版的票据');
+
+    prog.set(100, '正在写出 PDF…');
+    await nextFrame();
+    let bytes;
+    try { bytes = await out.save(); }
+    catch (e) { throw new Error('PDF 保存失败，浏览器内存可能不足'); }
+    state.lastBytes = bytes;                  // 留着给「另存为」直接写盘
+
+    let url;
+    try { url = URL.createObjectURL(new Blob([bytes], { type: 'application/pdf' })); }
+    catch (e) { throw new Error('预览地址创建失败，请刷新页面后重试'); }
+
+    // 新结果就绪后再统一替换旧结果
+    if (state.lastUrl) { try { URL.revokeObjectURL(state.lastUrl); } catch (e) {} }
+    state.lastUrl = url;
+    state.outputValid = true;
+
+    // 一页里上下叠两张票的会被拆成两张，所以实际票数可能多于导入的页数
+    const M = items.length;
+    const splitN = M - N;
+    const sec = prog.stop(`${M} 张票据 → ${pages} 页 A4`, 100);
+    prog.hide();                              // 结果已在预览面板汇总，进度条收起
+    const vecTip = vectorPages === pages ? '，矢量文字可选中' : (vectorPages > 0 ? '，部分页为矢量' : '');
+    const splitTip = splitN > 0 ? `，其中 ${splitN} 张是从同页拆出来的` : '';
+    setStatus(`✅ 已生成 ${pages} 页 A4（共 ${M} 张票据${splitTip}）${vecTip}，用时 ${sec}`, 'ok');
+
+    pvMeta.textContent = `共 ${pages} 页 · ${M} 张票据 · 用时 ${sec}`;
+    btnSave.href = url;
+    btnSave.setAttribute('download', outFileName());   // 文件名取界面上那个
+    btnSave.classList.remove('is-disabled');
+    btnSave.removeAttribute('aria-disabled');
+    btnOpen.hidden = false;
+    btnRegen.hidden = false;
+    btnFit.hidden = false;
+    applyFit();
+
+    // 窄屏（单列）时把预览滚进视野，宽屏左侧本来就在视线内
+    if (window.innerWidth <= 1080) previewEl.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    logEnd(true, pages, vectorPages, null, sec, M);
+    await logFlush();
+  } catch (err) {
+    console.error(err);                       // 原始错误保留在控制台，方便排查
+    logLine('异常      ' + ((err && err.stack) || err));
+    logEnd(false, 0, 0, err, ((Date.now() - _logT0) / 1000).toFixed(1));
+    await logFlush();
+    prog.fail('❌ 生成出错');
+    resetPreview();                           // 失败时不留可下载的旧结果
+    pvMeta.textContent = '生成失败';
+    setStatus('❌ ' + friendlyError(err, curName), 'err');
+  } finally {
+    setGenerating(false);                     // 成功、失败、异常都在这里解锁
+    render();
+  }
+}
+
+// 把底层异常翻译成普通用户看得懂的话
+function friendlyError(err, fileName) {
+  const msg = String((err && err.message) || err || '');
+  const name = fileName ? `「${fileName}」` : '文件';
+  if (/PDF 组件未加载|pdfjsLib|PDFLib|组件/i.test(msg)) {
+    return 'PDF 组件加载失败，请检查网络后刷新页面再试。';
+  }
+  if (/memory|Allocation|out of memory|too large/i.test(msg)) {
+    return '文件太大，浏览器内存不够用。建议一次处理 10 张以内。';
+  }
+  if (/Invalid PDF|InvalidPDF|structure|XRef|xref|No XObject|Bad |Expected |corrupt/i.test(msg)) {
+    return `无法读取${name}，文件可能已损坏，请重新下载后再试。`;
+  }
+  if (/SecurityError|tainted|cross-origin/i.test(msg)) {
+    return '图片读取受限，请改用上方「选择文件」重新添加。';
+  }
+  if (/PNG_EXPORT/i.test(msg)) {
+    return '图片导出失败，可能是浏览器内存不足。可以减少几张再试，或刷新页面后重新生成。';
+  }
+  // 生成流程里主动抛出的中文说明（已带页码/原因），直接展示给用户
+  if (/[\u4e00-\u9fa5]/.test(msg) && /失败|不足|损坏|无法|不支持|超过|未加载|没有可排版/.test(msg)) {
+    return msg;
+  }
+  // 兜底：把原始信息一并带出来（截断），否则用户只看到“出现异常”无从排查
+  const raw = msg.replace(/\s+/g, ' ').trim().slice(0, 80);
+  return `处理${name}时出现异常${raw ? `（${raw}）` : ''}，可以把它单独添加后再试一次。`;
+}
+
+// 初始化：预览先显示占位说明
+render();
+resetPreview();
+
+// 开发版源码（未打包）必须经本地服务访问：file:// 下浏览器禁止按路径加载 worker 与中文字体。
+// 打包后的单文件版已把 worker、CMap、标准字体全部内嵌，双击即可用，不受此限制。
+if (location.protocol === 'file:' && !PDF_BUNDLE) {
+  statusEl.textContent = '⚠️ 这是开发版源码，直接双击跑不起来；请用 node _dev/server.js 起本地服务，或使用根目录的单文件版';
+}
+</script>
+</body>
+</html>
